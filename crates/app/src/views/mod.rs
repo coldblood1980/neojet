@@ -1,0 +1,10 @@
+pub mod batch_task_modal;
+pub mod detail_panel;
+pub mod drop_zone;
+pub mod main_window;
+pub mod new_task_modal;
+pub mod settings_page;
+pub mod sidebar;
+pub mod task_context_dialogs;
+pub mod task_table;
+pub mod ytdlp_modal;

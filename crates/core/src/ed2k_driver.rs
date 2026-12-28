@@ -1,0 +1,1791 @@
+use crate::disk::RandomAccessFile;
+use crate::error::{CoreError, CoreResult};
+use crate::ftp_driver::download_ftp_segment;
+use crate::http_driver::{
+    SharedSegmentTable, download_single_assignment, tokio_util_cancel::CancelToken,
+};
+use crate::limiter::HierarchicalLimiter;
+use crate::model::*;
+use crate::protocol::{EngineEvent, LogLevel};
+use bytes::Bytes;
+use chrono::Utc;
+use encoding_rs::GBK;
+use flate2::read::ZlibDecoder;
+use percent_encoding::percent_decode_str;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::Notify;
+
+/// eDonkey2000 / eMule 标准分块大小：9,728,000 字节 (9500 KiB)
+pub const ED2K_PART_SIZE: u64 = 9_728_000;
+/// eDonkey2000 / eMule 标准子块请求大小：184,320 字节 (180 KiB)
+pub const ED2K_BLOCK_SIZE: u64 = 184_320;
+const MAX_ED2K_PACKET_LEN: usize = 2 * 1024 * 1024;
+const MAX_ED2K_CONCURRENT_PEERS: usize = 8;
+const ED2K_CLIENT_PORT: u16 = 4662;
+
+// 协议标识字节
+const OP_EDONKEYPROT: u8 = 0xE3;
+const OP_EMULEPROT: u8 = 0xC5;
+const OP_PACKEDPROT: u8 = 0xD4;
+
+// 服务器操作码 (OP_EDONKEYPROT)
+const OP_LOGINREQUEST: u8 = 0x01;
+const OP_GETSOURCES: u8 = 0x19;
+const OP_SERVERMESSAGE: u8 = 0x38;
+const OP_IDCHANGE: u8 = 0x40;
+const OP_FOUNDSOURCES: u8 = 0x42;
+const OP_FOUNDSOURCES_OBFU: u8 = 0x44;
+
+// Peer 操作码 (OP_EDONKEYPROT)
+const OP_HELLO: u8 = 0x01;
+const OP_SENDINGPART: u8 = 0x46;
+const OP_REQUESTPARTS: u8 = 0x47;
+const OP_FILEREQANSNOFIL: u8 = 0x48;
+const OP_HELLOANSWER: u8 = 0x4C;
+const OP_SETREQFILEID: u8 = 0x4F;
+const OP_FILESTATUS: u8 = 0x50;
+const OP_HASHSETREQUEST: u8 = 0x51;
+const OP_HASHSETANSWER: u8 = 0x52;
+const OP_STARTUPLOADREQ: u8 = 0x54;
+const OP_ACCEPTUPLOADREQ: u8 = 0x55;
+const OP_CANCELTRANSFER: u8 = 0x56;
+const OP_REQFILENAME: u8 = 0x58;
+const OP_QUEUERANKING: u8 = 0x5C;
+
+// eMule 扩展操作码 (OP_EMULEPROT)
+const OP_EMULEINFO: u8 = 0x01;
+const OP_EMULEINFOANSWER: u8 = 0x02;
+const OP_COMPRESSEDPART: u8 = 0x40;
+const OP_COMPRESSEDPART_I64: u8 = 0x41;
+const OP_SENDINGPART_I64: u8 = 0x46;
+const OP_REQUESTPARTS_I64: u8 = 0x47;
+const OP_QUEUERANKING_EMULE: u8 = 0x60;
+
+// Tag 类型与名称
+const TAGTYPE_STRING: u8 = 0x02;
+const TAGTYPE_UINT32: u8 = 0x03;
+const CT_NAME: u8 = 0x01;
+const CT_VERSION: u8 = 0x11;
+const CT_SERVER_FLAGS: u8 = 0x20;
+const CT_EMULE_VERSION: u8 = 0xFB;
+const EMULE_COMPAT_VERSION: u32 = 0x003C_0000;
+
+/// 内置经典公共 eD2k 引导服务器（仅在非纯本地回环源时按需使用）
+const DEFAULT_PUBLIC_ED2K_SERVERS: &[&str] = &[
+    "45.82.80.155:5687",
+    "91.208.162.87:4232",
+    "145.239.2.134:4661",
+    "176.123.5.89:4725",
+];
+
+// ---------------------------------------------------------------------------
+// RFC 1320 MD4 纯 Rust 实现（零外部依赖）
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct Md4 {
+    state: [u32; 4],
+    buffer: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Default for Md4 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Md4 {
+    pub fn new() -> Self {
+        Self {
+            state: [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476],
+            buffer: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    pub fn update(&mut self, mut input: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(input.len() as u64);
+
+        if self.buf_len > 0 {
+            let need = 64 - self.buf_len;
+            if input.len() < need {
+                self.buffer[self.buf_len..self.buf_len + input.len()].copy_from_slice(input);
+                self.buf_len += input.len();
+                return;
+            }
+            self.buffer[self.buf_len..64].copy_from_slice(&input[..need]);
+            let block = self.buffer;
+            self.compress(&block);
+            self.buf_len = 0;
+            input = &input[need..];
+        }
+
+        while input.len() >= 64 {
+            let block: [u8; 64] = input[..64].try_into().expect("slice len 64");
+            self.compress(&block);
+            input = &input[64..];
+        }
+
+        if !input.is_empty() {
+            self.buffer[..input.len()].copy_from_slice(input);
+            self.buf_len = input.len();
+        }
+    }
+
+    pub fn finalize(mut self) -> [u8; 16] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.update(&[0x80]);
+
+        if self.buf_len > 56 {
+            let pad = [0u8; 64];
+            let rem = 64 - self.buf_len;
+            self.update(&pad[..rem]);
+        }
+
+        let pad_len = 56 - self.buf_len;
+        if pad_len > 0 {
+            let pad = [0u8; 56];
+            self.update(&pad[..pad_len]);
+        }
+
+        self.update(&bit_len.to_le_bytes());
+
+        let mut out = [0u8; 16];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        out
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut x = [0u32; 16];
+        for (i, slot) in x.iter_mut().enumerate() {
+            *slot = u32::from_le_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+
+        let mut a = self.state[0];
+        let mut b = self.state[1];
+        let mut c = self.state[2];
+        let mut d = self.state[3];
+
+        #[inline]
+        fn f(x: u32, y: u32, z: u32) -> u32 {
+            (x & y) | (!x & z)
+        }
+        #[inline]
+        fn g(x: u32, y: u32, z: u32) -> u32 {
+            (x & y) | (x & z) | (y & z)
+        }
+        #[inline]
+        fn h(x: u32, y: u32, z: u32) -> u32 {
+            x ^ y ^ z
+        }
+
+        // Round 1
+        const R1_SHIFTS: [u32; 4] = [3, 7, 11, 19];
+        for i in 0..16 {
+            let s = R1_SHIFTS[i % 4];
+            match i % 4 {
+                0 => a = a.wrapping_add(f(b, c, d)).wrapping_add(x[i]).rotate_left(s),
+                1 => d = d.wrapping_add(f(a, b, c)).wrapping_add(x[i]).rotate_left(s),
+                2 => c = c.wrapping_add(f(d, a, b)).wrapping_add(x[i]).rotate_left(s),
+                _ => b = b.wrapping_add(f(c, d, a)).wrapping_add(x[i]).rotate_left(s),
+            }
+        }
+
+        // Round 2
+        const R2_IDX: [usize; 16] = [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15];
+        const R2_SHIFTS: [u32; 4] = [3, 5, 9, 13];
+        const R2_K: u32 = 0x5A82_7999;
+        for (i, &k) in R2_IDX.iter().enumerate() {
+            let s = R2_SHIFTS[i % 4];
+            match i % 4 {
+                0 => a = a.wrapping_add(g(b, c, d)).wrapping_add(x[k]).wrapping_add(R2_K).rotate_left(s),
+                1 => d = d.wrapping_add(g(a, b, c)).wrapping_add(x[k]).wrapping_add(R2_K).rotate_left(s),
+                2 => c = c.wrapping_add(g(d, a, b)).wrapping_add(x[k]).wrapping_add(R2_K).rotate_left(s),
+                _ => b = b.wrapping_add(g(c, d, a)).wrapping_add(x[k]).wrapping_add(R2_K).rotate_left(s),
+            }
+        }
+
+        // Round 3
+        const R3_IDX: [usize; 16] = [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15];
+        const R3_SHIFTS: [u32; 4] = [3, 9, 11, 15];
+        const R3_K: u32 = 0x6ED9_EBA1;
+        for (i, &k) in R3_IDX.iter().enumerate() {
+            let s = R3_SHIFTS[i % 4];
+            match i % 4 {
+                0 => a = a.wrapping_add(h(b, c, d)).wrapping_add(x[k]).wrapping_add(R3_K).rotate_left(s),
+                1 => d = d.wrapping_add(h(a, b, c)).wrapping_add(x[k]).wrapping_add(R3_K).rotate_left(s),
+                2 => c = c.wrapping_add(h(d, a, b)).wrapping_add(x[k]).wrapping_add(R3_K).rotate_left(s),
+                _ => b = b.wrapping_add(h(c, d, a)).wrapping_add(x[k]).wrapping_add(R3_K).rotate_left(s),
+            }
+        }
+
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
+    }
+}
+
+pub fn md4_digest(data: &[u8]) -> [u8; 16] {
+    let mut h = Md4::new();
+    h.update(data);
+    h.finalize()
+}
+
+/// 按 eD2k 9,728,000 字节分块规则计算 `(root_hash, part_hashes, total_size)`
+pub fn compute_ed2k_file_hashes<R: Read>(reader: &mut R) -> std::io::Result<([u8; 16], Vec<[u8; 16]>, u64)> {
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut part_hashes: Vec<[u8; 16]> = Vec::new();
+    let mut cur_part = Md4::new();
+    let mut cur_part_len: u64 = 0;
+    let mut total_size: u64 = 0;
+
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let mut slice = &buf[..n];
+        total_size += n as u64;
+
+        while !slice.is_empty() {
+            let space = (ED2K_PART_SIZE - cur_part_len) as usize;
+            let take = slice.len().min(space);
+            cur_part.update(&slice[..take]);
+            cur_part_len += take as u64;
+            slice = &slice[take..];
+
+            if cur_part_len == ED2K_PART_SIZE {
+                part_hashes.push(cur_part.finalize());
+                cur_part = Md4::new();
+                cur_part_len = 0;
+            }
+        }
+    }
+
+    if total_size == 0 {
+        return Ok((md4_digest(b""), Vec::new(), 0));
+    }
+
+    if cur_part_len > 0 {
+        part_hashes.push(cur_part.finalize());
+    }
+
+    let root = if total_size < ED2K_PART_SIZE {
+        part_hashes[0]
+    } else {
+        let mut root_hasher = Md4::new();
+        for ph in &part_hashes {
+            root_hasher.update(ph);
+        }
+        root_hasher.finalize()
+    };
+
+    Ok((root, part_hashes, total_size))
+}
+
+/// 异步校验下载完成的 eD2k 本地文件大小、分块哈希与根哈希
+pub async fn verify_ed2k_file_hash(
+    path: PathBuf,
+    expected_size: u64,
+    expected_file_hash: [u8; 16],
+    expected_part_hashes: Vec<[u8; 16]>,
+) -> CoreResult<()> {
+    tokio::task::spawn_blocking(move || {
+        let mut file = std::fs::File::open(&path)?;
+        let (root_hash, part_hashes, actual_size) = compute_ed2k_file_hashes(&mut file)?;
+        if actual_size != expected_size {
+            return Err(CoreError::Ed2k(format!(
+                "eD2k 文件大小不匹配: 期望 {expected_size} 字节，实际 {actual_size} 字节"
+            )));
+        }
+
+        if !expected_part_hashes.is_empty() && expected_part_hashes.len() == part_hashes.len() {
+            for (idx, (exp, act)) in expected_part_hashes
+                .iter()
+                .zip(part_hashes.iter())
+                .enumerate()
+            {
+                if exp != act {
+                    return Err(CoreError::ChecksumMismatch {
+                        expected: format!("part#{idx}:{}", hex::encode_upper(exp)),
+                        actual: format!("part#{idx}:{}", hex::encode_upper(act)),
+                    });
+                }
+            }
+        }
+
+        let mut matched = root_hash == expected_file_hash;
+        if !matched && expected_size > 0 && expected_size % ED2K_PART_SIZE == 0 {
+            // 兼容旧版 eMule 在整数分块大小文件末尾追加空尾块 MD4("") 计算的根哈希
+            let mut h = Md4::new();
+            for ph in &part_hashes {
+                h.update(ph);
+            }
+            h.update(&md4_digest(b""));
+            if h.finalize() == expected_file_hash {
+                matched = true;
+            } else if expected_size == ED2K_PART_SIZE && part_hashes[0] == expected_file_hash {
+                matched = true;
+            }
+        }
+
+        if !matched {
+            return Err(CoreError::ChecksumMismatch {
+                expected: hex::encode_upper(expected_file_hash),
+                actual: hex::encode_upper(root_hash),
+            });
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| CoreError::Internal(format!("eD2k 校验线程异常: {e}")))?
+}
+
+// ---------------------------------------------------------------------------
+// ed2k:// 链接解析
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct ParsedEd2kLink {
+    pub file_name: String,
+    pub file_size: u64,
+    pub file_hash: [u8; 16],
+    pub file_hash_hex: String,
+    pub part_hashes: Vec<[u8; 16]>,
+    pub aich_hash: Option<String>,
+    pub web_seeds: Vec<String>,
+    pub peer_sources: Vec<String>,
+    pub server_sources: Vec<String>,
+}
+
+fn decode_ed2k_filename(raw: &str) -> String {
+    let decoded_bytes = percent_decode_str(raw).collect::<Vec<u8>>();
+    match std::str::from_utf8(&decoded_bytes) {
+        Ok(s) => s.trim().to_string(),
+        Err(_) => GBK.decode(&decoded_bytes).0.trim().to_string(),
+    }
+}
+
+fn decode_hex_md4(s: &str) -> Option<[u8; 16]> {
+    let t = s.trim();
+    if t.len() != 32 {
+        return None;
+    }
+    let bytes = hex::decode(t).ok()?;
+    bytes.try_into().ok()
+}
+
+impl ParsedEd2kLink {
+    pub fn parse(raw: &str) -> CoreResult<Self> {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if !lower.starts_with("ed2k://") {
+            return Err(CoreError::Ed2k(format!("非 eD2k 协议链接: {trimmed}")));
+        }
+
+        let after_scheme = &trimmed[7..];
+        let body = after_scheme.strip_prefix('|').unwrap_or(after_scheme);
+        let parts: Vec<&str> = body.split('|').collect();
+        if parts.len() < 4 || !parts[0].eq_ignore_ascii_case("file") {
+            return Err(CoreError::Ed2k(
+                "无效的 eD2k 文件链接格式，应为 ed2k://|file|文件名|字节大小|MD4哈希|/".into(),
+            ));
+        }
+
+        let file_name = decode_ed2k_filename(parts[1]);
+        if file_name.is_empty() {
+            return Err(CoreError::Ed2k("eD2k 链接中的文件名为空".into()));
+        }
+
+        let file_size = parts[2]
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| CoreError::Ed2k(format!("eD2k 文件大小无效: '{}'", parts[2])))?;
+
+        let file_hash = decode_hex_md4(parts[3])
+            .ok_or_else(|| CoreError::Ed2k(format!("eD2k MD4 哈希无效（应为 32 位十六进制）: '{}'", parts[3])))?;
+
+        if file_size == 0 && file_hash != md4_digest(b"") {
+            return Err(CoreError::Ed2k(
+                "eD2k 文件大小为 0 且 MD4 不是空文件哈希".into(),
+            ));
+        }
+
+        let mut part_hashes = Vec::new();
+        let mut aich_hash = None;
+        let mut web_seeds = Vec::new();
+        let mut peer_sources = Vec::new();
+        let server_sources = Vec::new();
+
+        for seg in &parts[4..] {
+            let s = seg.trim();
+            if s.is_empty() || s == "/" {
+                continue;
+            }
+            let s_lower = s.to_ascii_lowercase();
+            if let Some(val) = s.strip_prefix("p=").or_else(|| s.strip_prefix("P=")) {
+                for h_str in val.split(':') {
+                    if let Some(h) = decode_hex_md4(h_str) {
+                        part_hashes.push(h);
+                    }
+                }
+            } else if let Some(val) = s.strip_prefix("h=").or_else(|| s.strip_prefix("H=")) {
+                let h = val.trim();
+                if !h.is_empty() {
+                    aich_hash = Some(h.to_string());
+                }
+            } else if s_lower.starts_with("s=") || s_lower.starts_with("s,") {
+                let val = s[2..].trim();
+                let val_lower = val.to_ascii_lowercase();
+                if val_lower.starts_with("http://")
+                    || val_lower.starts_with("https://")
+                    || val_lower.starts_with("ftp://")
+                    || val_lower.starts_with("ftps://")
+                {
+                    let seed = percent_decode_str(val).decode_utf8_lossy().into_owned();
+                    let final_seed = if url::Url::parse(&seed).is_ok() {
+                        seed
+                    } else {
+                        val.to_string()
+                    };
+                    if !web_seeds.contains(&final_seed) {
+                        web_seeds.push(final_seed);
+                    }
+                }
+            } else if s_lower.starts_with("sources,") || s_lower.starts_with("sources=") {
+                let val = s[8..].trim();
+                for entry in val.split(',') {
+                    let ep = entry.trim().trim_end_matches('/');
+                    if is_valid_host_port(ep) && !peer_sources.iter().any(|p| p == ep) {
+                        peer_sources.push(ep.to_string());
+                    }
+                }
+            }
+        }
+
+        Ok(Self {
+            file_name,
+            file_size,
+            file_hash,
+            file_hash_hex: hex::encode_upper(file_hash),
+            part_hashes,
+            aich_hash,
+            web_seeds,
+            peer_sources,
+            server_sources,
+        })
+    }
+}
+
+/// 解析 `ed2k://|server|<host>|<port>|/` 服务器链接 -> `Some("host:port")`
+pub fn parse_ed2k_server_link(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !trimmed.to_ascii_lowercase().starts_with("ed2k://") {
+        return None;
+    }
+    let body = trimmed[7..].strip_prefix('|').unwrap_or(&trimmed[7..]);
+    let parts: Vec<&str> = body.split('|').collect();
+    if parts.len() >= 3 && parts[0].eq_ignore_ascii_case("server") {
+        let host = parts[1].trim();
+        let port = parts[2].trim().parse::<u16>().ok()?;
+        if !host.is_empty() && port > 0 {
+            return Some(if host.contains(':') && !host.starts_with('[') {
+                format!("[{host}]:{port}")
+            } else {
+                format!("{host}:{port}")
+            });
+        }
+    }
+    None
+}
+
+/// 从任意剪贴板或拖拽文本中提取合法的 `ed2k://|file|...|/` 链接（兼容文件名包含空格）
+pub fn extract_ed2k_link_from_text(raw_text: &str) -> Option<String> {
+    let lower = raw_text.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find("ed2k://|file|") {
+        let start = search_from + rel;
+        let rest = &raw_text[start..];
+        let line_end = rest.find(['\r', '\n']).unwrap_or(rest.len());
+        let line = &rest[..line_end];
+
+        // 优先截取到最后一个 `|/` 闭合符（兼容 `/|sources,ip:port|/` 扩展尾缀）
+        if let Some(end_idx) = line.rfind("|/") {
+            let candidate = &line[..end_idx + 2];
+            if ParsedEd2kLink::parse(candidate).is_ok() {
+                return Some(candidate.to_string());
+            }
+        }
+        // 回退按空白边界尝试解析
+        let ws_end = line.find(char::is_whitespace).unwrap_or(line.len());
+        let candidate = line[..ws_end].trim_matches(|c: char| matches!(c, '"' | '\'' | '<' | '>'));
+        if ParsedEd2kLink::parse(candidate).is_ok() {
+            return Some(candidate.to_string());
+        }
+        search_from = start + 7;
+    }
+    None
+}
+
+fn is_valid_host_port(ep: &str) -> bool {
+    if ep.is_empty() {
+        return false;
+    }
+    if ep.parse::<SocketAddr>().is_ok() {
+        return true;
+    }
+    if let Some((host, port_str)) = ep.rsplit_once(':') {
+        let host = host.trim();
+        !host.is_empty()
+            && !host.contains('/')
+            && !host.contains(char::is_whitespace)
+            && port_str.trim().parse::<u16>().is_ok_and(|p| p > 0)
+    } else {
+        false
+    }
+}
+
+fn is_loopback_endpoint(ep: &str) -> bool {
+    let ep = ep.trim();
+    if let Ok(sa) = ep.parse::<SocketAddr>() {
+        return sa.ip().is_loopback();
+    }
+    if let Some((host, _)) = ep.rsplit_once(':') {
+        let h = host.trim().trim_matches(|c| c == '[' || c == ']');
+        return h.eq_ignore_ascii_case("localhost")
+            || h.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    }
+    false
+}
+
+fn is_loopback_url(raw_url: &str) -> bool {
+    url::Url::parse(raw_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|s| s.to_string()))
+        .is_some_and(|h| {
+            h.eq_ignore_ascii_case("localhost")
+                || h.trim_matches(|c| c == '[' || c == ']')
+                    .parse::<IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        })
+}
+
+#[derive(Default)]
+struct ResolvedEd2kSources {
+    servers: Vec<String>,
+    peers: Vec<String>,
+    web_seeds: Vec<String>,
+}
+
+fn collect_ed2k_sources(link: &ParsedEd2kLink, mirror_urls: &[String]) -> ResolvedEd2kSources {
+    let mut out = ResolvedEd2kSources::default();
+    let push_unique = |list: &mut Vec<String>, val: String| {
+        if !val.is_empty() && !list.contains(&val) {
+            list.push(val);
+        }
+    };
+
+    for s in &link.server_sources {
+        push_unique(&mut out.servers, s.clone());
+    }
+    for p in &link.peer_sources {
+        push_unique(&mut out.peers, p.clone());
+    }
+    for w in &link.web_seeds {
+        push_unique(&mut out.web_seeds, w.clone());
+    }
+
+    for item in mirror_urls {
+        let t = item.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let lower = t.to_ascii_lowercase();
+        if let Some(srv) = parse_ed2k_server_link(t) {
+            push_unique(&mut out.servers, srv);
+        } else if let Some(rest) = t
+            .strip_prefix("server://")
+            .or_else(|| t.strip_prefix("SERVER://"))
+        {
+            let ep = rest.trim_end_matches('/');
+            if is_valid_host_port(ep) {
+                push_unique(&mut out.servers, ep.to_string());
+            }
+        } else if let Some(rest) = t
+            .strip_prefix("peer://")
+            .or_else(|| t.strip_prefix("PEER://"))
+        {
+            let ep = rest.trim_end_matches('/');
+            if is_valid_host_port(ep) {
+                push_unique(&mut out.peers, ep.to_string());
+            }
+        } else if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("ftp://")
+            || lower.starts_with("ftps://")
+        {
+            push_unique(&mut out.web_seeds, t.to_string());
+        } else if is_valid_host_port(t) {
+            push_unique(&mut out.peers, t.to_string());
+        }
+    }
+
+    let has_any = !out.servers.is_empty() || !out.peers.is_empty() || !out.web_seeds.is_empty();
+    let only_loopback = has_any
+        && out.servers.iter().all(|s| is_loopback_endpoint(s))
+        && out.peers.iter().all(|p| is_loopback_endpoint(p))
+        && out.web_seeds.iter().all(|w| is_loopback_url(w));
+
+    if !only_loopback {
+        for srv in DEFAULT_PUBLIC_ED2K_SERVERS {
+            push_unique(&mut out.servers, (*srv).to_string());
+        }
+    }
+
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 二进制数据包编解码 & SOCKS5 代理连接
+// ---------------------------------------------------------------------------
+
+fn generate_emule_user_hash() -> [u8; 16] {
+    let mut hash = *uuid::Uuid::new_v4().as_bytes();
+    hash[5] = 14;
+    hash[14] = 111;
+    hash
+}
+
+fn push_string_tag(buf: &mut Vec<u8>, name_id: u8, val: &str) {
+    buf.push(TAGTYPE_STRING);
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.push(name_id);
+    let bytes = val.as_bytes();
+    buf.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+    buf.extend_from_slice(bytes);
+}
+
+fn push_u32_tag(buf: &mut Vec<u8>, name_id: u8, val: u32) {
+    buf.push(TAGTYPE_UINT32);
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.push(name_id);
+    buf.extend_from_slice(&val.to_le_bytes());
+}
+
+async fn write_ed2k_packet(
+    stream: &mut TcpStream,
+    proto: u8,
+    opcode: u8,
+    payload: &[u8],
+) -> CoreResult<()> {
+    let len_field = (payload.len() as u32)
+        .checked_add(1)
+        .ok_or_else(|| CoreError::Ed2k("eD2k 数据包过大".into()))?;
+    let mut frame = Vec::with_capacity(6 + payload.len());
+    frame.push(proto);
+    frame.extend_from_slice(&len_field.to_le_bytes());
+    frame.push(opcode);
+    frame.extend_from_slice(payload);
+    stream.write_all(&frame).await?;
+    Ok(())
+}
+
+async fn read_ed2k_packet(stream: &mut TcpStream) -> CoreResult<(u8, u8, Vec<u8>)> {
+    let mut header = [0u8; 5];
+    stream.read_exact(&mut header).await?;
+    let proto = header[0];
+    if !matches!(proto, OP_EDONKEYPROT | OP_EMULEPROT | OP_PACKEDPROT) {
+        return Err(CoreError::Ed2k(format!("未知 eD2k 协议标识: 0x{proto:02X}")));
+    }
+    let len_plus_1 = u32::from_le_bytes([header[1], header[2], header[3], header[4]]) as usize;
+    if len_plus_1 == 0 || len_plus_1 > MAX_ED2K_PACKET_LEN {
+        return Err(CoreError::Ed2k(format!("非法 eD2k 数据包长度: {len_plus_1}")));
+    }
+    let opcode = stream.read_u8().await?;
+    let mut payload = vec![0u8; len_plus_1 - 1];
+    if !payload.is_empty() {
+        stream.read_exact(&mut payload).await?;
+    }
+
+    if proto == OP_PACKEDPROT {
+        let mut decoder = ZlibDecoder::new(&payload[..]);
+        let mut decompressed = Vec::new();
+        decoder
+            .read_to_end(&mut decompressed)
+            .map_err(|e| CoreError::Ed2k(format!("OP_PACKEDPROT zlib 解压失败: {e}")))?;
+        return Ok((OP_EMULEPROT, opcode, decompressed));
+    }
+
+    Ok((proto, opcode, payload))
+}
+
+async fn connect_tcp_with_proxy(
+    endpoint: &str,
+    socks_proxy_url: Option<&str>,
+) -> CoreResult<TcpStream> {
+    if !is_loopback_endpoint(endpoint) {
+        if let Some(proxy_raw) = socks_proxy_url {
+            if let Ok(parsed) = url::Url::parse(proxy_raw) {
+                let proxy_host = parsed.host_str().unwrap_or("127.0.0.1");
+                let proxy_port = parsed.port().unwrap_or(1080);
+                let proxy_addr = format!("{proxy_host}:{proxy_port}");
+                let target_owned = endpoint.to_string();
+                let username = parsed.username().to_string();
+                let password = parsed.password().unwrap_or("").to_string();
+
+                let stream_res = tokio::time::timeout(Duration::from_secs(12), async move {
+                    if !username.is_empty() || !password.is_empty() {
+                        tokio_socks::tcp::Socks5Stream::connect_with_password(
+                            proxy_addr.as_str(),
+                            target_owned.as_str(),
+                            &username,
+                            &password,
+                        )
+                        .await
+                        .map(|s| s.into_inner())
+                    } else {
+                        tokio_socks::tcp::Socks5Stream::connect(
+                            proxy_addr.as_str(),
+                            target_owned.as_str(),
+                        )
+                        .await
+                        .map(|s| s.into_inner())
+                    }
+                })
+                .await
+                .map_err(|_| CoreError::Ed2k(format!("通过 SOCKS5 连接 {endpoint} 超时")))?
+                .map_err(|e| CoreError::Ed2k(format!("SOCKS5 连接 {endpoint} 失败: {e}")))?;
+
+                return Ok(stream_res);
+            }
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(endpoint))
+        .await
+        .map_err(|_| CoreError::Ed2k(format!("连接 {endpoint} 超时")))?
+        .map_err(CoreError::Io)
+}
+
+// ---------------------------------------------------------------------------
+// eD2k 索引服务器查源
+// ---------------------------------------------------------------------------
+
+async fn query_ed2k_server_sources(
+    server_ep: String,
+    user_hash: [u8; 16],
+    file_hash: [u8; 16],
+    file_size: u64,
+    socks_proxy: Option<String>,
+    task_id: TaskId,
+    event_tx: UnboundedSender<EngineEvent>,
+    cancel_token: CancelToken,
+) -> CoreResult<Vec<String>> {
+    let mut stream = tokio::select! {
+        _ = cancel_token.cancelled() => return Err(CoreError::Cancelled),
+        r = connect_tcp_with_proxy(&server_ep, socks_proxy.as_deref()) => r?,
+    };
+
+    // 发送 OP_LOGINREQUEST (0xE3, 0x01)
+    let mut login = Vec::with_capacity(64);
+    login.extend_from_slice(&user_hash);
+    login.extend_from_slice(&0u32.to_le_bytes()); // client ID (请求分配)
+    login.extend_from_slice(&ED2K_CLIENT_PORT.to_le_bytes());
+    login.extend_from_slice(&4u32.to_le_bytes()); // tag count
+    push_string_tag(&mut login, CT_NAME, "Neojet");
+    push_u32_tag(&mut login, CT_VERSION, 0x3C);
+    push_u32_tag(&mut login, CT_SERVER_FLAGS, 0x038D);
+    push_u32_tag(&mut login, CT_EMULE_VERSION, EMULE_COMPAT_VERSION);
+
+    write_ed2k_packet(&mut stream, OP_EDONKEYPROT, OP_LOGINREQUEST, &login).await?;
+
+    // 等待 OP_IDCHANGE
+    let login_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let remaining = login_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(CoreError::Ed2k(format!("eD2k 服务器 [{server_ep}] 登录响应超时")));
+        }
+        let pkt = tokio::select! {
+            _ = cancel_token.cancelled() => return Err(CoreError::Cancelled),
+            r = tokio::time::timeout(remaining, read_ed2k_packet(&mut stream)) => {
+                r.map_err(|_| CoreError::Ed2k(format!("eD2k 服务器 [{server_ep}] 登录超时")))??
+            }
+        };
+        let (proto, opcode, payload) = pkt;
+        if proto == OP_EDONKEYPROT && opcode == OP_SERVERMESSAGE && payload.len() >= 2 {
+            let msg_len = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+            if payload.len() >= 2 + msg_len {
+                let msg = String::from_utf8_lossy(&payload[2..2 + msg_len]);
+                let first_line = msg.lines().next().unwrap_or("").trim();
+                if !first_line.is_empty() {
+                    emit_worker_log(
+                        &event_tx,
+                        task_id,
+                        0,
+                        LogLevel::Info,
+                        format!("eD2k 服务器 [{server_ep}]: {first_line}"),
+                    );
+                }
+            }
+        } else if proto == OP_EDONKEYPROT && opcode == OP_IDCHANGE && payload.len() >= 4 {
+            let assigned_id = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+            emit_worker_log(
+                &event_tx,
+                task_id,
+                0,
+                LogLevel::Info,
+                format!(
+                    "已登录 eD2k 服务器 [{server_ep}] (ID: {assigned_id} {})",
+                    if assigned_id >= 16_777_216 {
+                        "HighID"
+                    } else {
+                        "LowID"
+                    }
+                ),
+            );
+            break;
+        }
+    }
+
+    // 发送 OP_GETSOURCES (0xE3, 0x19)
+    let mut query = Vec::with_capacity(24);
+    query.extend_from_slice(&file_hash);
+    if file_size >= u32::MAX as u64 {
+        query.extend_from_slice(&0u32.to_le_bytes()); // 64-bit size marker
+        query.extend_from_slice(&file_size.to_le_bytes());
+    } else {
+        query.extend_from_slice(&(file_size as u32).to_le_bytes());
+    }
+    write_ed2k_packet(&mut stream, OP_EDONKEYPROT, OP_GETSOURCES, &query).await?;
+
+    // 读取 OP_FOUNDSOURCES (0x42) / OP_FOUNDSOURCES_OBFU (0x44)
+    let mut found_peers = Vec::new();
+    let src_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        let remaining = src_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let res = tokio::select! {
+            _ = cancel_token.cancelled() => return Err(CoreError::Cancelled),
+            r = tokio::time::timeout(remaining, read_ed2k_packet(&mut stream)) => r,
+        };
+        let Ok(Ok((proto, opcode, payload))) = res else {
+            break;
+        };
+        if proto != OP_EDONKEYPROT {
+            continue;
+        }
+        if (opcode == OP_FOUNDSOURCES || opcode == OP_FOUNDSOURCES_OBFU) && payload.len() >= 17 {
+            if payload[..16] != file_hash {
+                continue;
+            }
+            let count = payload[16] as usize;
+            let mut cursor = 17usize;
+            for _ in 0..count {
+                if cursor + 6 > payload.len() {
+                    break;
+                }
+                let ip_le = u32::from_le_bytes([
+                    payload[cursor],
+                    payload[cursor + 1],
+                    payload[cursor + 2],
+                    payload[cursor + 3],
+                ]);
+                let port = u16::from_le_bytes([payload[cursor + 4], payload[cursor + 5]]);
+                let b0 = payload[cursor];
+                let b1 = payload[cursor + 1];
+                let b2 = payload[cursor + 2];
+                let b3 = payload[cursor + 3];
+                cursor += 6;
+
+                if opcode == OP_FOUNDSOURCES_OBFU {
+                    if cursor >= payload.len() {
+                        break;
+                    }
+                    let crypt_opt = payload[cursor];
+                    cursor += 1;
+                    if (crypt_opt & 0x80) != 0 {
+                        if cursor + 16 > payload.len() {
+                            break;
+                        }
+                        cursor += 16;
+                    }
+                }
+
+                // 过滤 LowID (ip_le < 16_777_216) 与 0 端口
+                if ip_le >= 16_777_216 && port > 0 {
+                    let addr = SocketAddr::from((Ipv4Addr::new(b0, b1, b2, b3), port));
+                    let s = addr.to_string();
+                    if !found_peers.contains(&s) {
+                        found_peers.push(s);
+                    }
+                }
+            }
+            break;
+        }
+    }
+
+    Ok(found_peers)
+}
+
+// ---------------------------------------------------------------------------
+// eD2k / eMule Peer 握手与分片传输
+// ---------------------------------------------------------------------------
+
+struct PeerCountGuard(Arc<AtomicU32>);
+
+impl PeerCountGuard {
+    fn acquire(counter: Arc<AtomicU32>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for PeerCountGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn build_hello_payload(user_hash: &[u8; 16], include_hash_len_prefix: bool) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(64);
+    if include_hash_len_prefix {
+        buf.push(16u8);
+    }
+    buf.extend_from_slice(user_hash);
+    buf.extend_from_slice(&0u32.to_le_bytes()); // IP
+    buf.extend_from_slice(&ED2K_CLIENT_PORT.to_le_bytes());
+    buf.extend_from_slice(&3u32.to_le_bytes()); // tag count
+    push_string_tag(&mut buf, CT_NAME, "Neojet");
+    push_u32_tag(&mut buf, CT_VERSION, 0x3C);
+    push_u32_tag(&mut buf, CT_EMULE_VERSION, EMULE_COMPAT_VERSION);
+    buf.extend_from_slice(&0u32.to_le_bytes()); // server IP
+    buf.extend_from_slice(&0u16.to_le_bytes()); // server port
+    buf
+}
+
+fn build_emule_info_payload() -> Vec<u8> {
+    let mut buf = Vec::with_capacity(16);
+    buf.push(0x47); // client version
+    buf.push(0x01); // protocol version
+    buf.extend_from_slice(&0u32.to_le_bytes()); // tag count
+    buf
+}
+
+fn parse_part_bitmap(payload: &[u8], file_hash: &[u8; 16], file_size: u64) -> Option<Vec<bool>> {
+    if payload.len() < 18 || payload[..16] != *file_hash {
+        return None;
+    }
+    let part_count = u16::from_le_bytes([payload[16], payload[17]]) as usize;
+    if part_count == 0 {
+        let total_parts = file_size.div_ceil(ED2K_PART_SIZE).max(1) as usize;
+        return Some(vec![true; total_parts]);
+    }
+    let bytes_needed = part_count.div_ceil(8);
+    if payload.len() < 18 + bytes_needed {
+        return None;
+    }
+    let mut bitmap = Vec::with_capacity(part_count);
+    for i in 0..part_count {
+        let b = payload[18 + i / 8];
+        bitmap.push((b & (1 << (i % 8))) != 0);
+    }
+    Some(bitmap)
+}
+
+async fn send_request_parts(
+    stream: &mut TcpStream,
+    file_hash: &[u8; 16],
+    use_i64: bool,
+    ranges: &[(u64, u64)], // (start, end_exclusive)
+) -> CoreResult<()> {
+    if use_i64 {
+        let mut p = Vec::with_capacity(16 + 48);
+        p.extend_from_slice(file_hash);
+        for i in 0..3 {
+            let s = ranges.get(i).map(|r| r.0).unwrap_or(0);
+            p.extend_from_slice(&s.to_le_bytes());
+        }
+        for i in 0..3 {
+            let e = ranges.get(i).map(|r| r.1).unwrap_or(0);
+            p.extend_from_slice(&e.to_le_bytes());
+        }
+        write_ed2k_packet(stream, OP_EMULEPROT, OP_REQUESTPARTS_I64, &p).await
+    } else {
+        let mut p = Vec::with_capacity(16 + 24);
+        p.extend_from_slice(file_hash);
+        for i in 0..3 {
+            let s = ranges.get(i).map(|r| r.0 as u32).unwrap_or(0);
+            p.extend_from_slice(&s.to_le_bytes());
+        }
+        for i in 0..3 {
+            let e = ranges.get(i).map(|r| r.1 as u32).unwrap_or(0);
+            p.extend_from_slice(&e.to_le_bytes());
+        }
+        write_ed2k_packet(stream, OP_EDONKEYPROT, OP_REQUESTPARTS, &p).await
+    }
+}
+
+struct CompressedBlockAccum {
+    total_compressed_len: usize,
+    data: Vec<u8>,
+}
+
+struct ActiveSegGuard {
+    table: Arc<SharedSegmentTable>,
+    seg_index: Option<u16>,
+}
+
+impl ActiveSegGuard {
+    fn new(table: Arc<SharedSegmentTable>, seg_index: u16) -> Self {
+        Self {
+            table,
+            seg_index: Some(seg_index),
+        }
+    }
+
+    fn complete(&mut self) {
+        self.seg_index = None;
+    }
+}
+
+impl Drop for ActiveSegGuard {
+    fn drop(&mut self) {
+        if let Some(idx) = self.seg_index.take() {
+            self.table.release_to_pending(idx);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ed2k_peer_worker(
+    worker_id: u8,
+    peer_ep: String,
+    user_hash: [u8; 16],
+    link: ParsedEd2kLink,
+    socks_proxy: Option<String>,
+    seg_table: Arc<SharedSegmentTable>,
+    disk: RandomAccessFile,
+    limiter: HierarchicalLimiter,
+    connected_peers: Arc<AtomicU32>,
+    task_id: TaskId,
+    event_tx: UnboundedSender<EngineEvent>,
+    cancel_token: CancelToken,
+) -> CoreResult<()> {
+    let mut stream = tokio::select! {
+        _ = cancel_token.cancelled() => return Err(CoreError::Cancelled),
+        r = connect_tcp_with_proxy(&peer_ep, socks_proxy.as_deref()) => r?,
+    };
+
+    // 1. 握手：发送 OP_HELLO
+    let hello = build_hello_payload(&user_hash, true);
+    write_ed2k_packet(&mut stream, OP_EDONKEYPROT, OP_HELLO, &hello).await?;
+
+    let hs_deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    loop {
+        let remaining = hs_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(CoreError::Ed2k(format!("Peer [{peer_ep}] 握手超时")));
+        }
+        let (proto, opcode, _) = tokio::select! {
+            _ = cancel_token.cancelled() => return Err(CoreError::Cancelled),
+            r = tokio::time::timeout(remaining, read_ed2k_packet(&mut stream)) => {
+                r.map_err(|_| CoreError::Ed2k(format!("Peer [{peer_ep}] 握手响应超时")))??
+            }
+        };
+        if proto == OP_EDONKEYPROT && opcode == OP_HELLOANSWER {
+            break;
+        } else if proto == OP_EDONKEYPROT && opcode == OP_HELLO {
+            let ans = build_hello_payload(&user_hash, false);
+            let _ = write_ed2k_packet(&mut stream, OP_EDONKEYPROT, OP_HELLOANSWER, &ans).await;
+        } else if proto == OP_EMULEPROT && opcode == OP_EMULEINFO {
+            let info = build_emule_info_payload();
+            let _ = write_ed2k_packet(&mut stream, OP_EMULEPROT, OP_EMULEINFOANSWER, &info).await;
+        }
+    }
+
+    // 2. 请求文件名、声明目标文件 ID 及排队获取上传槽位
+    write_ed2k_packet(&mut stream, OP_EDONKEYPROT, OP_REQFILENAME, &link.file_hash).await?;
+    write_ed2k_packet(&mut stream, OP_EDONKEYPROT, OP_SETREQFILEID, &link.file_hash).await?;
+    if link.file_size >= ED2K_PART_SIZE && link.part_hashes.is_empty() {
+        let _ = write_ed2k_packet(&mut stream, OP_EDONKEYPROT, OP_HASHSETREQUEST, &link.file_hash).await;
+    }
+    write_ed2k_packet(&mut stream, OP_EDONKEYPROT, OP_STARTUPLOADREQ, &link.file_hash).await?;
+
+    let mut part_bitmap: Option<Vec<bool>> = None;
+    let slot_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if seg_table.is_all_completed() {
+            return Ok(());
+        }
+        let remaining = slot_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(CoreError::Ed2k(format!("Peer [{peer_ep}] 等待上传槽位超时")));
+        }
+        let (proto, opcode, payload) = tokio::select! {
+            _ = cancel_token.cancelled() => return Err(CoreError::Cancelled),
+            r = tokio::time::timeout(remaining, read_ed2k_packet(&mut stream)) => {
+                r.map_err(|_| CoreError::Ed2k(format!("Peer [{peer_ep}] 排队超时")))??
+            }
+        };
+        match (proto, opcode) {
+            (OP_EDONKEYPROT, OP_FILESTATUS) => {
+                part_bitmap = parse_part_bitmap(&payload, &link.file_hash, link.file_size);
+            }
+            (OP_EDONKEYPROT, OP_FILEREQANSNOFIL) => {
+                return Err(CoreError::Ed2k(format!("Peer [{peer_ep}] 未持有目标文件")));
+            }
+            (OP_EDONKEYPROT, OP_QUEUERANKING) if payload.len() >= 2 => {
+                let rank = u16::from_le_bytes([payload[0], payload[1]]);
+                emit_worker_log(
+                    &event_tx,
+                    task_id,
+                    worker_id,
+                    LogLevel::Info,
+                    format!("eD2k [{peer_ep}] 正在对方上传队列中等待，当前排位: #{rank}"),
+                );
+            }
+            (OP_EMULEPROT, OP_QUEUERANKING_EMULE) if payload.len() >= 2 => {
+                let rank = u16::from_le_bytes([payload[0], payload[1]]);
+                emit_worker_log(
+                    &event_tx,
+                    task_id,
+                    worker_id,
+                    LogLevel::Info,
+                    format!("eD2k [{peer_ep}] 排队中，当前排位: #{rank}"),
+                );
+            }
+            (OP_EDONKEYPROT, OP_ACCEPTUPLOADREQ) => {
+                break;
+            }
+            (OP_EDONKEYPROT, OP_HELLO) => {
+                let ans = build_hello_payload(&user_hash, false);
+                let _ = write_ed2k_packet(&mut stream, OP_EDONKEYPROT, OP_HELLOANSWER, &ans).await;
+            }
+            (OP_EMULEPROT, OP_EMULEINFO) => {
+                let info = build_emule_info_payload();
+                let _ = write_ed2k_packet(&mut stream, OP_EMULEPROT, OP_EMULEINFOANSWER, &info).await;
+            }
+            (OP_EDONKEYPROT, OP_HASHSETANSWER) => {}
+            _ => {}
+        }
+    }
+
+    let _peer_guard = PeerCountGuard::acquire(connected_peers);
+    emit_worker_log(
+        &event_tx,
+        task_id,
+        worker_id,
+        LogLevel::Info,
+        format!("已获得 eD2k Peer [{peer_ep}] 上传槽位，开始分片传输"),
+    );
+
+    let use_i64 = link.file_size >= u32::MAX as u64;
+
+    // 3. 分片下载主循环
+    while !cancel_token.is_cancelled() {
+        let Some(work) = seg_table.acquire_work_for_parts(part_bitmap.as_deref(), ED2K_PART_SIZE)
+        else {
+            break;
+        };
+        let mut seg_guard = ActiveSegGuard::new(Arc::clone(&seg_table), work.seg_index);
+
+        if let Some(victim) = work.stolen_from {
+            emit_worker_log(
+                &event_tx,
+                task_id,
+                worker_id,
+                LogLevel::Info,
+                format!(
+                    "eD2k [{peer_ep}] 动态窃取分片 #{victim} 后半段 -> 新分片 #{} [{}-{}]",
+                    work.seg_index, work.start_offset, work.initial_end
+                ),
+            );
+        }
+
+        let mut next_req_offset = work.start_offset;
+        let seg_end_excl = work.initial_end + 1;
+        let mut write_cursor = work.start_offset;
+        let mut compressed_accum: HashMap<u64, CompressedBlockAccum> = HashMap::new();
+        let mut pending_blocks: VecDeque<(u64, u64)> = VecDeque::new();
+        let mut seg_done = false;
+
+        while !seg_done {
+            // 填充最多 3 个子块流水线
+            if pending_blocks.is_empty() && next_req_offset < seg_end_excl {
+                let mut batch = Vec::with_capacity(3);
+                while batch.len() < 3 && next_req_offset < seg_end_excl {
+                    let b_end = (next_req_offset + ED2K_BLOCK_SIZE).min(seg_end_excl);
+                    batch.push((next_req_offset, b_end));
+                    pending_blocks.push_back((next_req_offset, b_end));
+                    next_req_offset = b_end;
+                }
+                send_request_parts(&mut stream, &link.file_hash, use_i64, &batch).await?;
+            } else if pending_blocks.is_empty() {
+                break;
+            }
+
+            let (proto, opcode, payload) = tokio::select! {
+                _ = cancel_token.cancelled() => return Err(CoreError::Cancelled),
+                r = tokio::time::timeout(Duration::from_secs(20), read_ed2k_packet(&mut stream)) => {
+                    r.map_err(|_| CoreError::Ed2k(format!("Peer [{peer_ep}] 数据包接收超时")))??
+                }
+            };
+
+            let maybe_chunk: Option<(u64, Vec<u8>)> = match (proto, opcode) {
+                (OP_EDONKEYPROT, OP_SENDINGPART) if payload.len() >= 24 => {
+                    if payload[..16] != link.file_hash {
+                        None
+                    } else {
+                        let start = u32::from_le_bytes(payload[16..20].try_into().unwrap()) as u64;
+                        let end_excl = u32::from_le_bytes(payload[20..24].try_into().unwrap()) as u64;
+                        let data = &payload[24..];
+                        let expected_len = end_excl.saturating_sub(start) as usize;
+                        let take = data.len().min(expected_len);
+                        Some((start, data[..take].to_vec()))
+                    }
+                }
+                (OP_EMULEPROT, OP_SENDINGPART_I64) if payload.len() >= 32 => {
+                    if payload[..16] != link.file_hash {
+                        None
+                    } else {
+                        let start = u64::from_le_bytes(payload[16..24].try_into().unwrap());
+                        let end_excl = u64::from_le_bytes(payload[24..32].try_into().unwrap());
+                        let data = &payload[32..];
+                        let expected_len = end_excl.saturating_sub(start) as usize;
+                        let take = data.len().min(expected_len);
+                        Some((start, data[..take].to_vec()))
+                    }
+                }
+                (OP_EMULEPROT, OP_COMPRESSEDPART) if payload.len() >= 24 => {
+                    if payload[..16] != link.file_hash {
+                        None
+                    } else {
+                        let start = u32::from_le_bytes(payload[16..20].try_into().unwrap()) as u64;
+                        let total_comp =
+                            u32::from_le_bytes(payload[20..24].try_into().unwrap()) as usize;
+                        handle_compressed_fragment(
+                            &mut compressed_accum,
+                            start,
+                            total_comp,
+                            &payload[24..],
+                        )?
+                    }
+                }
+                (OP_EMULEPROT, OP_COMPRESSEDPART_I64) if payload.len() >= 28 => {
+                    if payload[..16] != link.file_hash {
+                        None
+                    } else {
+                        let start = u64::from_le_bytes(payload[16..24].try_into().unwrap());
+                        let total_comp =
+                            u32::from_le_bytes(payload[24..28].try_into().unwrap()) as usize;
+                        handle_compressed_fragment(
+                            &mut compressed_accum,
+                            start,
+                            total_comp,
+                            &payload[28..],
+                        )?
+                    }
+                }
+                (OP_EDONKEYPROT, OP_FILEREQANSNOFIL) => {
+                    return Err(CoreError::Ed2k(format!("Peer [{peer_ep}] 已移除该文件")));
+                }
+                _ => None,
+            };
+
+            if let Some((start_off, chunk_bytes)) = maybe_chunk {
+                let mut offset = start_off;
+                let mut slice = chunk_bytes.as_slice();
+                if offset < write_cursor {
+                    let skip = (write_cursor - offset) as usize;
+                    if skip >= slice.len() {
+                        continue;
+                    }
+                    slice = &slice[skip..];
+                    offset = write_cursor;
+                }
+                if offset != write_cursor {
+                    // 仅对连续区间推进；若乱序则先直接写盘并检查是否覆盖当前分片边界
+                    let (_, end_cur) = match seg_table.current_segment_bounds(work.seg_index) {
+                        Some(b) => b,
+                        None => {
+                            seg_guard.complete();
+                            break;
+                        }
+                    };
+                    if offset <= end_cur {
+                        let max_w = (end_cur - offset + 1) as usize;
+                        let wlen = slice.len().min(max_w);
+                        if wlen > 0 {
+                            limiter.acquire(wlen).await;
+                            disk.write_all_at(offset, Bytes::copy_from_slice(&slice[..wlen]))
+                                .await?;
+                        }
+                    }
+                    continue;
+                }
+
+                let (write_len, reached_end) =
+                    seg_table.claim_chunk(work.seg_index, offset, slice.len());
+                if write_len > 0 {
+                    limiter.acquire(write_len).await;
+                    if let Err(io_err) = disk
+                        .write_all_at(offset, Bytes::copy_from_slice(&slice[..write_len]))
+                        .await
+                    {
+                        seg_table.mark_failure(work.seg_index, Some(offset));
+                        seg_guard.complete();
+                        return Err(io_err);
+                    }
+                    write_cursor += write_len as u64;
+                }
+
+                while let Some(&(_, b_end)) = pending_blocks.front() {
+                    if write_cursor >= b_end {
+                        pending_blocks.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+
+                if reached_end {
+                    seg_done = true;
+                    seg_guard.complete();
+                    emit_worker_log(
+                        &event_tx,
+                        task_id,
+                        worker_id,
+                        LogLevel::Info,
+                        format!("eD2k [{peer_ep}] 分片 #{} 下载完成", work.seg_index),
+                    );
+                }
+            }
+        }
+    }
+
+    let _ = write_ed2k_packet(&mut stream, OP_EDONKEYPROT, OP_CANCELTRANSFER, &[]).await;
+    Ok(())
+}
+
+fn handle_compressed_fragment(
+    accum_map: &mut HashMap<u64, CompressedBlockAccum>,
+    start: u64,
+    total_compressed_len: usize,
+    fragment: &[u8],
+) -> CoreResult<Option<(u64, Vec<u8>)>> {
+    if total_compressed_len == 0 || total_compressed_len > MAX_ED2K_PACKET_LEN {
+        return Err(CoreError::Ed2k(format!(
+            "非法压缩块长度: {total_compressed_len}"
+        )));
+    }
+    let entry = accum_map
+        .entry(start)
+        .or_insert_with(|| CompressedBlockAccum {
+            total_compressed_len,
+            data: Vec::with_capacity(total_compressed_len),
+        });
+    entry.data.extend_from_slice(fragment);
+
+    if entry.data.len() >= entry.total_compressed_len {
+        let finished = accum_map.remove(&start).expect("entry exists");
+        let mut decoder = ZlibDecoder::new(&finished.data[..finished.total_compressed_len]);
+        let mut decompressed = Vec::new();
+        decoder
+            .read_to_end(&mut decompressed)
+            .map_err(|e| CoreError::Ed2k(format!("OP_COMPRESSEDPART zlib 解压失败: {e}")))?;
+        return Ok(Some((start, decompressed)));
+    }
+    Ok(None)
+}
+
+// ---------------------------------------------------------------------------
+// 混合调度器入口（eD2k 服务器查源 + 多 Peer 并发 + HTTP/FTP WebSeed）
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_ed2k_download(
+    client: reqwest::Client,
+    task: DownloadTask,
+    link: ParsedEd2kLink,
+    seg_table: Arc<SharedSegmentTable>,
+    disk: RandomAccessFile,
+    limiter: HierarchicalLimiter,
+    socks_proxy: Option<String>,
+    connected_peers: Arc<AtomicU32>,
+    event_tx: UnboundedSender<EngineEvent>,
+    cancel_token: CancelToken,
+) -> CoreResult<()> {
+    let sources = collect_ed2k_sources(&link, &task.mirror_urls);
+    let user_hash = generate_emule_user_hash();
+
+    emit_worker_log(
+        &event_tx,
+        task.id,
+        0,
+        LogLevel::Info,
+        format!(
+            "启动 eD2k 引擎 | MD4: {} | 服务器: {} 个 | 直连节点: {} 个 | WebSeed: {} 个",
+            link.file_hash_hex,
+            sources.servers.len(),
+            sources.peers.len(),
+            sources.web_seeds.len()
+        ),
+    );
+
+    if sources.servers.is_empty() && sources.peers.is_empty() && sources.web_seeds.is_empty() {
+        return Err(CoreError::Ed2k("未找到任何可用的 eD2k 服务器、节点或 WebSeed 镜像源".into()));
+    }
+
+    let peer_queue: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let seen_peers: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let notify = Arc::new(Notify::new());
+
+    {
+        let mut q = peer_queue.lock().unwrap();
+        let mut seen = seen_peers.lock().unwrap();
+        for p in sources.peers {
+            if seen.insert(p.clone()) {
+                q.push_back(p);
+            }
+        }
+    }
+
+    // 1. 并发查询 eD2k 服务器源列表
+    let mut server_handles = Vec::new();
+    for srv in sources.servers {
+        let pq = Arc::clone(&peer_queue);
+        let sp = Arc::clone(&seen_peers);
+        let nt = Arc::clone(&notify);
+        let tx = event_tx.clone();
+        let ct = cancel_token.clone();
+        let proxy = socks_proxy.clone();
+        let tid = task.id;
+        let fhash = link.file_hash;
+        let fsize = link.file_size;
+
+        server_handles.push(tokio::spawn(async move {
+            match query_ed2k_server_sources(
+                srv.clone(),
+                user_hash,
+                fhash,
+                fsize,
+                proxy,
+                tid,
+                tx.clone(),
+                ct,
+            )
+            .await
+            {
+                Ok(peers) => {
+                    let mut added = 0usize;
+                    if !peers.is_empty() {
+                        let mut q = pq.lock().unwrap();
+                        let mut seen = sp.lock().unwrap();
+                        for p in peers {
+                            if seen.insert(p.clone()) {
+                                q.push_back(p);
+                                added += 1;
+                            }
+                        }
+                    }
+                    if added > 0 {
+                        emit_worker_log(
+                            &tx,
+                            tid,
+                            0,
+                            LogLevel::Info,
+                            format!("eD2k 服务器 [{srv}] 返回 {added} 个新 Peer 节点"),
+                        );
+                        nt.notify_waiters();
+                    }
+                }
+                Err(CoreError::Cancelled) => {}
+                Err(e) => {
+                    emit_worker_log(
+                        &tx,
+                        tid,
+                        0,
+                        LogLevel::Warn,
+                        format!("查询 eD2k 服务器 [{srv}] 失败: {e}"),
+                    );
+                }
+            }
+        }));
+    }
+
+    let servers_done = Arc::new(tokio::sync::Notify::new());
+    let servers_finished_flag = Arc::new(std::sync::atomic::AtomicBool::new(server_handles.is_empty()));
+    {
+        let sd = Arc::clone(&servers_done);
+        let sf = Arc::clone(&servers_finished_flag);
+        tokio::spawn(async move {
+            for h in server_handles {
+                let _ = h.await;
+            }
+            sf.store(true, Ordering::SeqCst);
+            sd.notify_waiters();
+        });
+    }
+
+    // 2. 启动可选的 HTTP/FTP WebSeed 混合加速协程
+    let mut worker_handles = tokio::task::JoinSet::new();
+    for (idx, seed_url) in sources.web_seeds.into_iter().enumerate() {
+        let client_w = client.clone();
+        let headers_w = task.headers.clone();
+        let seg_w = Arc::clone(&seg_table);
+        let disk_w = disk.clone();
+        let lim_w = limiter.clone();
+        let tx_w = event_tx.clone();
+        let ct_w = cancel_token.clone();
+        let tid = task.id;
+        let worker_id = (50 + idx).min(250) as u8;
+
+        worker_handles.spawn(async move {
+            while !ct_w.is_cancelled() {
+                let Some(work) = seg_w.acquire_work() else {
+                    break;
+                };
+                let proto = ProtocolKind::detect(&seed_url);
+                let res = match proto {
+                    ProtocolKind::Ftp => {
+                        download_ftp_segment(
+                            &seed_url, true, &work, &seg_w, &disk_w, &lim_w, &ct_w,
+                        )
+                        .await
+                    }
+                    _ => {
+                        download_single_assignment(
+                            &client_w, &seed_url, &headers_w, true, &work, &seg_w, &disk_w, &lim_w,
+                            &ct_w,
+                        )
+                        .await
+                    }
+                };
+                match res {
+                    Ok(()) => {
+                        emit_worker_log(
+                            &tx_w,
+                            tid,
+                            worker_id,
+                            LogLevel::Info,
+                            format!("eD2k WebSeed [{seed_url}] 完成分片 #{}", work.seg_index),
+                        );
+                    }
+                    Err(CoreError::Cancelled) => {
+                        seg_w.release_to_pending(work.seg_index);
+                        break;
+                    }
+                    Err(e) => {
+                        seg_w.release_to_pending(work.seg_index);
+                        emit_worker_log(
+                            &tx_w,
+                            tid,
+                            worker_id,
+                            LogLevel::Warn,
+                            format!("eD2k WebSeed [{seed_url}] 异常: {e}"),
+                        );
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    // 3. 启动 P2P Peer 并发调度池
+    let max_peers = (task.max_threads as usize).clamp(1, MAX_ED2K_CONCURRENT_PEERS);
+    for slot in 0..max_peers {
+        let worker_id = (slot + 1) as u8;
+        let pq = Arc::clone(&peer_queue);
+        let nt = Arc::clone(&notify);
+        let sd = Arc::clone(&servers_done);
+        let sf = Arc::clone(&servers_finished_flag);
+        let link_w = link.clone();
+        let seg_w = Arc::clone(&seg_table);
+        let disk_w = disk.clone();
+        let lim_w = limiter.clone();
+        let cp_w = Arc::clone(&connected_peers);
+        let tx_w = event_tx.clone();
+        let ct_w = cancel_token.clone();
+        let proxy_w = socks_proxy.clone();
+        let tid = task.id;
+
+        worker_handles.spawn(async move {
+            loop {
+                if ct_w.is_cancelled() || seg_w.is_all_completed() {
+                    break;
+                }
+                let next_peer = pq.lock().unwrap().pop_front();
+                let Some(peer_ep) = next_peer else {
+                    if sf.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = ct_w.cancelled() => break,
+                        _ = nt.notified() => continue,
+                        _ = sd.notified() => continue,
+                        _ = tokio::time::sleep(Duration::from_millis(300)) => continue,
+                    }
+                };
+
+                match run_ed2k_peer_worker(
+                    worker_id,
+                    peer_ep.clone(),
+                    user_hash,
+                    link_w.clone(),
+                    proxy_w.clone(),
+                    Arc::clone(&seg_w),
+                    disk_w.clone(),
+                    lim_w.clone(),
+                    Arc::clone(&cp_w),
+                    tid,
+                    tx_w.clone(),
+                    ct_w.clone(),
+                )
+                .await
+                {
+                    Ok(()) => {}
+                    Err(CoreError::Cancelled) => break,
+                    Err(e) => {
+                        emit_worker_log(
+                            &tx_w,
+                            tid,
+                            worker_id,
+                            LogLevel::Warn,
+                            format!("eD2k 节点 [{peer_ep}] 结束: {e}"),
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    while worker_handles.join_next().await.is_some() {}
+
+    if cancel_token.is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
+
+    if !seg_table.is_all_completed() {
+        return Err(CoreError::Ed2k(
+            "未能从 eD2k 服务器/节点获取完整文件数据（可稍后重试或在“管理多镜像源”中添加 server:// 或 HTTP/FTP WebSeed）"
+                .into(),
+        ));
+    }
+
+    disk.sync_data().await?;
+    Ok(())
+}
+
+fn emit_worker_log(
+    tx: &UnboundedSender<EngineEvent>,
+    task_id: TaskId,
+    worker_id: u8,
+    level: LogLevel,
+    message: String,
+) {
+    let _ = tx.send(EngineEvent::WorkerLog {
+        task_id,
+        worker_id,
+        timestamp: Utc::now().timestamp_millis(),
+        level,
+        message,
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rfc1320_md4_vectors() {
+        assert_eq!(
+            hex::encode(md4_digest(b"")),
+            "31d6cfe0d16ae931b73c59d7e0c089c0"
+        );
+        assert_eq!(
+            hex::encode(md4_digest(b"a")),
+            "bde52cb31de33e46245e05fbdbd6fb24"
+        );
+        assert_eq!(
+            hex::encode(md4_digest(b"abc")),
+            "a448017aaf21d8525fc10ae87aa6729d"
+        );
+        assert_eq!(
+            hex::encode(md4_digest(b"message digest")),
+            "d9130a8164549fe818874806e1c7014b"
+        );
+        assert_eq!(
+            hex::encode(md4_digest(b"abcdefghijklmnopqrstuvwxyz")),
+            "d79e1c308aa5bbcdeea8ed63df412da9"
+        );
+    }
+
+    #[test]
+    fn test_parse_ed2k_links_and_extensions() {
+        let link = "ed2k://|file|Ubuntu%2024.04.iso|1048576|0123456789ABCDEF0123456789ABCDEF|p=11111111111111111111111111111111:22222222222222222222222222222222|h=ABCDEF123456|s=https://mirror.example.com/ubuntu.iso|/|sources,1.2.3.4:4662,5.6.7.8:5555|/";
+        let parsed = ParsedEd2kLink::parse(link).expect("parse ed2k link");
+        assert_eq!(parsed.file_name, "Ubuntu 24.04.iso");
+        assert_eq!(parsed.file_size, 1_048_576);
+        assert_eq!(parsed.file_hash_hex, "0123456789ABCDEF0123456789ABCDEF");
+        assert_eq!(parsed.part_hashes.len(), 2);
+        assert_eq!(parsed.aich_hash.as_deref(), Some("ABCDEF123456"));
+        assert_eq!(parsed.web_seeds, vec!["https://mirror.example.com/ubuntu.iso"]);
+        assert_eq!(parsed.peer_sources, vec!["1.2.3.4:4662", "5.6.7.8:5555"]);
+
+        // GBK 编码中文文件名兜底解码
+        let gbk_bytes = GBK.encode("电驴测试.zip").0;
+        let gbk_pct: String = gbk_bytes.iter().map(|b| format!("%{b:02X}")).collect();
+        let gbk_link = format!("ed2k://|file|{gbk_pct}|4096|0123456789abcdef0123456789abcdef|/");
+        let parsed_gbk = ParsedEd2kLink::parse(&gbk_link).expect("parse gbk ed2k link");
+        assert_eq!(parsed_gbk.file_name, "电驴测试.zip");
+
+        assert_eq!(
+            parse_ed2k_server_link("ed2k://|server|127.0.0.1|4661|/").as_deref(),
+            Some("127.0.0.1:4661")
+        );
+
+        let noisy_text = "下载链接: ed2k://|file|Movie Name.mkv|2048|0123456789abcdef0123456789abcdef|/ 欢迎分享";
+        assert_eq!(
+            extract_ed2k_link_from_text(noisy_text).as_deref(),
+            Some("ed2k://|file|Movie Name.mkv|2048|0123456789abcdef0123456789abcdef|/")
+        );
+    }
+
+    #[test]
+    fn test_compute_ed2k_multipart_hash() {
+        let size = ED2K_PART_SIZE as usize + 1234;
+        let data = vec![0x42u8; size];
+        let mut cursor = std::io::Cursor::new(&data);
+        let (root, parts, total) = compute_ed2k_file_hashes(&mut cursor).expect("compute hash");
+        assert_eq!(total, size as u64);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0], md4_digest(&data[..ED2K_PART_SIZE as usize]));
+        assert_eq!(parts[1], md4_digest(&data[ED2K_PART_SIZE as usize..]));
+        let mut concat = Vec::with_capacity(32);
+        concat.extend_from_slice(&parts[0]);
+        concat.extend_from_slice(&parts[1]);
+        assert_eq!(root, md4_digest(&concat));
+    }
+}

@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>Neojet</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="header">
+    <div class="brand">
+      <img src="icons/icon48.png" alt="Neojet" class="logo" />
+      <div>
+        <div class="title">Neojet 接管助手</div>
+        <div id="statusText" class="status offline">检测本地客户端中...</div>
+      </div>
+    </div>
+    <button id="focusBtn" class="ghost-btn" title="唤醒桌面主窗口">主窗口</button>
+  </div>
+
+  <div class="section">
+    <button id="parseTabBtn" class="ytdlp-btn">解析当前网页音视频 (yt-dlp)</button>
+  </div>
+
+  <div class="section">
+    <div id="takeoverSummary" class="sub-label">接管策略同步中...</div>
+  </div>
+
+  <div class="section">
+    <div class="sub-label">手动投递链接（支持 HTTP / FTP / Magnet / eD2k）</div>
+    <div class="input-group">
+      <input type="text" id="manualUrl" placeholder="https://... / ftp://... / magnet:?... / ed2k://..." />
+      <button id="sendUrlBtn" class="primary-btn">下载</button>
+    </div>
+    <div id="feedbackMsg" class="feedback"></div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

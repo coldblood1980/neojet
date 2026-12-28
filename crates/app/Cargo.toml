@@ -1,0 +1,24 @@
+[package]
+name = "neojet-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+neojet-core = { path = "../core" }
+neojet-platform = { path = "../platform" }
+neojet-ipc = { path = "../ipc" }
+gpui-kit.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+open.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3.0"

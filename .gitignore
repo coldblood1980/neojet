@@ -1,0 +1,24 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Packaged release outputs
+/dist/
+
+# Local Cargo mirror configuration
+/.cargo/config.toml
+
+# Logs and debug symbols
+*.log
+*.pdb
+
+# Incomplete download / temp files
+*.fg!
+*.part
+*.ytdl
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,2246 @@
+use crate::bt_driver::{
+    execute_bt_download, extract_provisional_bt_name, BtResolvedMeta, BtSessionManager,
+    SharedBtProgress,
+};
+use crate::disk::{
+    apply_server_file_time, parse_server_timestamp, sanitize_and_resolve_filename,
+    verify_file_checksum, RandomAccessFile,
+};
+use crate::ed2k_driver::{execute_ed2k_download, verify_ed2k_file_hash, ParsedEd2kLink};
+use crate::error::{CoreError, CoreResult};
+use crate::ftp_driver::ParsedFtpTarget;
+use crate::http_driver::{
+    build_http_client, execute_segmented_download, execute_unknown_size_download,
+    plan_initial_segments, probe_task_sources, tokio_util_cancel::CancelToken, ProbeMetadata,
+    SharedSegmentTable,
+};
+use crate::ytdlp_driver::{
+    download_official_ytdlp, execute_ytdlp_download, extract_ytdlp_info, probe_ytdlp_env,
+    resolve_tool_binary, sanitize_ytdlp_stem, SharedYtDlpProgress, HEADER_EXTRA_YTDLP_FORMAT,
+};
+use crate::limiter::{HierarchicalLimiter, RateLimiter};
+use crate::model::*;
+use crate::protocol::*;
+use crate::storage::Storage;
+use chrono::Utc;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::oneshot;
+use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+pub struct ManagerConfig {
+    pub max_concurrent_tasks: usize,
+    pub global_speed_limit_bps: Option<u64>,
+    pub default_save_dir: Option<PathBuf>,
+    pub bt_session_dir: Option<PathBuf>,
+    pub disable_bt_dht: bool,
+    pub proxy: ProxySettings,
+    pub ytdlp_path: Option<PathBuf>,
+    pub ffmpeg_path: Option<PathBuf>,
+    pub app_data_dir: Option<PathBuf>,
+    pub use_server_time: bool,
+}
+
+impl Default for ManagerConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent_tasks: 3,
+            global_speed_limit_bps: None,
+            default_save_dir: None,
+            bt_session_dir: None,
+            disable_bt_dht: false,
+            proxy: ProxySettings::no_proxy(),
+            ytdlp_path: None,
+            ffmpeg_path: None,
+            app_data_dir: None,
+            use_server_time: false,
+        }
+    }
+}
+
+/// 供 UI 层、CLI 或 IPC 调用的线程安全引擎句柄
+#[derive(Clone)]
+pub struct EngineHandle {
+    cmd_tx: UnboundedSender<ManagerEnvelope>,
+}
+
+enum ManagerEnvelope {
+    Ui(UiCommand),
+    CreateWithReply(CreateTaskReq, oneshot::Sender<CoreResult<DownloadTask>>),
+    ListTasks(oneshot::Sender<Vec<DownloadTask>>),
+    CheckYtDlpStatus(oneshot::Sender<YtDlpEnvStatus>),
+    InstallYtDlp(oneshot::Sender<CoreResult<(PathBuf, String)>>),
+    ExtractYtDlpInfo {
+        url: String,
+        headers: RequestHeaders,
+        reply: oneshot::Sender<CoreResult<YtDlpMediaInfo>>,
+    },
+    RenameTask {
+        id: TaskId,
+        new_name: String,
+        reply: oneshot::Sender<CoreResult<DownloadTask>>,
+    },
+    CheckTaskUpdate {
+        id: TaskId,
+        reply: oneshot::Sender<CoreResult<TaskUpdateCheckResult>>,
+    },
+    Internal(InternalOutcome),
+}
+
+enum InternalOutcome {
+    Probed {
+        task_id: TaskId,
+        final_url: String,
+        file_name: String,
+        save_dir: PathBuf,
+        category_id: CategoryId,
+        total_size: Option<u64>,
+        accept_ranges: bool,
+        etag: Option<String>,
+        last_modified: Option<String>,
+        bt_info_hash: Option<String>,
+        segments: Vec<Segment>,
+        progress_src: ProgressSource,
+    },
+    Verifying(TaskId),
+    Finished {
+        task_id: TaskId,
+        final_size: u64,
+    },
+    Stopped {
+        task_id: TaskId,
+        reason: StopReason,
+        segments: Option<(u64, Vec<Segment>)>,
+    },
+}
+
+enum StopReason {
+    Paused,
+    Failed(String),
+}
+
+#[derive(Clone)]
+enum ProgressSource {
+    None,
+    Segmented(Arc<SharedSegmentTable>),
+    Ed2k {
+        table: Arc<SharedSegmentTable>,
+        connected_peers: Arc<AtomicU32>,
+    },
+    UnknownSize(Arc<AtomicU64>),
+    BitTorrent(Arc<SharedBtProgress>),
+    YtDlp(Arc<SharedYtDlpProgress>),
+}
+
+impl ProgressSource {
+    fn current_snapshot(&self) -> (u64, Vec<Segment>) {
+        match self {
+            Self::None => (0, Vec::new()),
+            Self::Segmented(table) => table.snapshot(),
+            Self::Ed2k { table, .. } => table.snapshot(),
+            Self::UnknownSize(counter) => (counter.load(Ordering::Relaxed), Vec::new()),
+            Self::BitTorrent(bt) => {
+                let snap = bt.snapshot();
+                (snap.downloaded_bytes, snap.segments)
+            }
+            Self::YtDlp(yt) => {
+                let snap = yt.snapshot();
+                (snap.downloaded_bytes, snap.segments)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopIntent {
+    Pause,
+    Redownload,
+    Delete { delete_file: bool },
+}
+
+struct ActiveRuntime {
+    cancel_token: CancelToken,
+    limiter: HierarchicalLimiter,
+    progress_src: ProgressSource,
+    stop_intent: Option<StopIntent>,
+    last_sampled_bytes: u64,
+    last_sampled_at: Instant,
+    ema_speed_bps: f64,
+    transfer_started_at: Option<Instant>,
+}
+
+impl ActiveRuntime {
+    fn settle_transfer_elapsed_ms(&mut self, ensure_nonzero: bool) -> u64 {
+        if let Some(start) = self.transfer_started_at.take() {
+            let ms = Instant::now().saturating_duration_since(start).as_millis() as u64;
+            if ensure_nonzero {
+                ms.max(1)
+            } else {
+                ms
+            }
+        } else {
+            0
+        }
+    }
+}
+
+pub struct DownloadManager {
+    storage: Storage,
+    client: reqwest::Client,
+    bt_mgr: BtSessionManager,
+    config: ManagerConfig,
+    global_limiter: Arc<RateLimiter>,
+    use_server_time_flag: Arc<AtomicBool>,
+    tasks: HashMap<TaskId, DownloadTask>,
+    active: HashMap<TaskId, ActiveRuntime>,
+    event_tx: UnboundedSender<EngineEvent>,
+    self_tx: UnboundedSender<ManagerEnvelope>,
+    was_busy_last_tick: bool,
+}
+
+impl EngineHandle {
+    pub fn send(&self, cmd: UiCommand) -> CoreResult<()> {
+        self.cmd_tx
+            .send(ManagerEnvelope::Ui(cmd))
+            .map_err(|_| CoreError::Internal("下载引擎已关闭".into()))
+    }
+
+    /// 创建任务并异步等待任务元数据入库返回（方便 CLI 与新建任务弹窗直接拿到 TaskId）
+    pub async fn create_task(&self, req: CreateTaskReq) -> CoreResult<DownloadTask> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ManagerEnvelope::CreateWithReply(req, tx))
+            .map_err(|_| CoreError::Internal("下载引擎已关闭".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Internal("下载引擎未响应".into()))?
+    }
+
+    pub async fn list_tasks(&self) -> CoreResult<Vec<DownloadTask>> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ManagerEnvelope::ListTasks(tx))
+            .map_err(|_| CoreError::Internal("下载引擎已关闭".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Internal("下载引擎未响应".into()))
+    }
+
+    pub async fn check_ytdlp_status(&self) -> CoreResult<YtDlpEnvStatus> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ManagerEnvelope::CheckYtDlpStatus(tx))
+            .map_err(|_| CoreError::Internal("下载引擎已关闭".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Internal("下载引擎未响应".into()))
+    }
+
+    pub async fn install_ytdlp(&self) -> CoreResult<(PathBuf, String)> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ManagerEnvelope::InstallYtDlp(tx))
+            .map_err(|_| CoreError::Internal("下载引擎已关闭".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Internal("下载引擎未响应".into()))?
+    }
+
+    pub async fn extract_ytdlp_info(
+        &self,
+        url: String,
+        headers: RequestHeaders,
+    ) -> CoreResult<YtDlpMediaInfo> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ManagerEnvelope::ExtractYtDlpInfo {
+                url,
+                headers,
+                reply: tx,
+            })
+            .map_err(|_| CoreError::Internal("下载引擎已关闭".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Internal("下载引擎未响应".into()))?
+    }
+
+    pub async fn rename_task(&self, id: TaskId, new_name: String) -> CoreResult<DownloadTask> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ManagerEnvelope::RenameTask {
+                id,
+                new_name,
+                reply: tx,
+            })
+            .map_err(|_| CoreError::Internal("下载引擎已关闭".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Internal("下载引擎未响应".into()))?
+    }
+
+    pub async fn check_task_update(&self, id: TaskId) -> CoreResult<TaskUpdateCheckResult> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ManagerEnvelope::CheckTaskUpdate { id, reply: tx })
+            .map_err(|_| CoreError::Internal("下载引擎已关闭".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Internal("下载引擎未响应".into()))?
+    }
+}
+
+impl DownloadManager {
+    /// 在当前 Tokio 运行时中启动后台管理器协程，返回控制句柄与事件流接收端
+    pub fn spawn(
+        storage: Storage,
+        config: ManagerConfig,
+    ) -> CoreResult<(EngineHandle, UnboundedReceiver<EngineEvent>)> {
+        let client = build_http_client(&config.proxy).or_else(|e| {
+            tracing::warn!("初始化代理客户端失败 ({e})，回退直连模式");
+            build_http_client(&ProxySettings::no_proxy())
+        })?;
+        let existing_tasks = storage.list_tasks()?;
+        let mut tasks_map = HashMap::with_capacity(existing_tasks.len());
+        for t in existing_tasks {
+            tasks_map.insert(t.id, t);
+        }
+
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let global_limiter = Arc::new(RateLimiter::new(config.global_speed_limit_bps));
+        let use_server_time_flag = Arc::new(AtomicBool::new(config.use_server_time));
+        let bt_dir = config
+            .bt_session_dir
+            .clone()
+            .or_else(|| config.default_save_dir.as_ref().map(|d| d.join(".bt_session")))
+            .unwrap_or_else(|| std::env::temp_dir().join("neojet_bt_session"));
+        let bt_mgr = BtSessionManager::new(
+            bt_dir,
+            config.disable_bt_dht,
+            config.proxy.bt_socks5_proxy_url(),
+        );
+
+        let mgr = Self {
+            storage,
+            client,
+            bt_mgr,
+            config,
+            global_limiter,
+            use_server_time_flag,
+            tasks: tasks_map,
+            active: HashMap::new(),
+            event_tx,
+            self_tx: cmd_tx.clone(),
+            was_busy_last_tick: false,
+        };
+
+        tokio::spawn(mgr.run_loop(cmd_rx));
+
+        Ok((EngineHandle { cmd_tx }, event_rx))
+    }
+
+    async fn run_loop(mut self, mut cmd_rx: UnboundedReceiver<ManagerEnvelope>) {
+        let mut tick_interval = tokio::time::interval(Duration::from_millis(100));
+        tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let mut flush_interval = tokio::time::interval(Duration::from_secs(1));
+        flush_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        self.schedule_queued_tasks();
+
+        loop {
+            tokio::select! {
+                maybe_msg = cmd_rx.recv() => {
+                    let Some(msg) = maybe_msg else {
+                        self.graceful_shutdown().await;
+                        break;
+                    };
+                    match msg {
+                        ManagerEnvelope::Ui(UiCommand::Shutdown) => {
+                            self.graceful_shutdown().await;
+                            break;
+                        }
+                        ManagerEnvelope::Ui(cmd) => self.handle_ui_command(cmd),
+                        ManagerEnvelope::CreateWithReply(req, reply) => {
+                            let res = self.create_task_internal(req);
+                            let _ = reply.send(res);
+                        }
+                        ManagerEnvelope::ListTasks(reply) => {
+                            let mut list: Vec<_> = self.tasks.values().cloned().collect();
+                            list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+                            let _ = reply.send(list);
+                        }
+                        ManagerEnvelope::CheckYtDlpStatus(reply) => {
+                            let y = self.config.ytdlp_path.clone();
+                            let f = self.config.ffmpeg_path.clone();
+                            let d = self.config.app_data_dir.clone();
+                            tokio::spawn(async move {
+                                let status =
+                                    probe_ytdlp_env(y.as_deref(), f.as_deref(), d.as_deref()).await;
+                                let _ = reply.send(status);
+                            });
+                        }
+                        ManagerEnvelope::InstallYtDlp(reply) => {
+                            let client = self.client.clone();
+                            let bin_dir = self
+                                .config
+                                .app_data_dir
+                                .clone()
+                                .unwrap_or_else(|| std::env::temp_dir().join("Neojet"))
+                                .join("bin");
+                            tokio::spawn(async move {
+                                let res = download_official_ytdlp(&client, &bin_dir).await;
+                                let _ = reply.send(res);
+                            });
+                        }
+                        ManagerEnvelope::ExtractYtDlpInfo {
+                            url,
+                            headers,
+                            reply,
+                        } => {
+                            let custom_y = self.config.ytdlp_path.clone();
+                            let custom_f = self.config.ffmpeg_path.clone();
+                            let data_dir = self.config.app_data_dir.clone();
+                            let proxy = self.config.proxy.clone();
+                            let temp_dir = data_dir
+                                .clone()
+                                .unwrap_or_else(|| std::env::temp_dir().join("Neojet"))
+                                .join("tmp");
+                            tokio::spawn(async move {
+                                let Some(ytdlp_bin) = resolve_tool_binary(
+                                    "yt-dlp",
+                                    custom_y.as_deref(),
+                                    data_dir.as_deref(),
+                                ) else {
+                                    let _ = reply.send(Err(CoreError::YtDlp(
+                                        "尚未检测到 yt-dlp，请先点击「一键下载官方 yt-dlp.exe」或在设置中指定路径".into(),
+                                    )));
+                                    return;
+                                };
+                                let ffmpeg_bin = resolve_tool_binary(
+                                    "ffmpeg",
+                                    custom_f.as_deref(),
+                                    data_dir.as_deref(),
+                                );
+                                let res = extract_ytdlp_info(
+                                    &ytdlp_bin,
+                                    ffmpeg_bin.as_deref(),
+                                    &proxy,
+                                    &temp_dir,
+                                    &url,
+                                    &headers,
+                                )
+                                .await;
+                                let _ = reply.send(res);
+                            });
+                        }
+                        ManagerEnvelope::RenameTask {
+                            id,
+                            new_name,
+                            reply,
+                        } => {
+                            let res = self.rename_task_internal(id, new_name);
+                            let _ = reply.send(res);
+                        }
+                        ManagerEnvelope::CheckTaskUpdate { id, reply } => {
+                            let Some(task) = self.tasks.get(&id).cloned() else {
+                                let _ = reply.send(Err(CoreError::TaskNotFound(id)));
+                                continue;
+                            };
+                            let client = self.client.clone();
+                            tokio::spawn(async move {
+                                let res = check_task_update_async(&client, &task).await;
+                                let _ = reply.send(res);
+                            });
+                        }
+                        ManagerEnvelope::Internal(outcome) => self.handle_internal_outcome(outcome),
+                    }
+                }
+                _ = tick_interval.tick() => {
+                    self.emit_tick_snapshot();
+                }
+                _ = flush_interval.tick() => {
+                    self.flush_active_segments_to_db();
+                }
+            }
+        }
+    }
+
+    fn handle_ui_command(&mut self, cmd: UiCommand) {
+        match cmd {
+            UiCommand::CreateTask(req) => {
+                let _ = self.create_task_internal(req);
+            }
+            UiCommand::PauseTask(id) => self.pause_task(id),
+            UiCommand::ResumeTask(id) => self.resume_task(id),
+            UiCommand::RedownloadTask(id) => self.redownload_task(id),
+            UiCommand::CancelTask { id, delete_file } => self.cancel_or_remove_task(id, delete_file),
+            UiCommand::PauseAll => {
+                let ids: Vec<TaskId> = self
+                    .tasks
+                    .values()
+                    .filter(|t| {
+                        matches!(
+                            t.status,
+                            TaskStatus::Queued | TaskStatus::Probing | TaskStatus::Downloading
+                        )
+                    })
+                    .map(|t| t.id)
+                    .collect();
+                for id in ids {
+                    self.pause_task(id);
+                }
+            }
+            UiCommand::ResumeAll => {
+                let ids: Vec<TaskId> = self
+                    .tasks
+                    .values()
+                    .filter(|t| matches!(t.status, TaskStatus::Paused | TaskStatus::Failed))
+                    .map(|t| t.id)
+                    .collect();
+                for id in ids {
+                    self.resume_task(id);
+                }
+            }
+            UiCommand::UpdateGlobalSpeedLimit(limit) => {
+                self.config.global_speed_limit_bps = limit;
+                self.global_limiter.set_limit(limit);
+            }
+            UiCommand::UpdateTaskSpeedLimit { id, limit_bps } => {
+                if let Some(task) = self.tasks.get_mut(&id) {
+                    task.speed_limit_bps = limit_bps;
+                    let _ = self.storage.upsert_task(task);
+                    let _ = self.event_tx.send(EngineEvent::TaskUpdated(task.clone()));
+                }
+                if let Some(rt) = self.active.get(&id) {
+                    rt.limiter.set_task_limit(limit_bps);
+                }
+            }
+            UiCommand::UpdateMaxConcurrentTasks(max) => {
+                self.config.max_concurrent_tasks = max.max(1);
+                self.schedule_queued_tasks();
+            }
+            UiCommand::UpdateDefaultSaveDir(dir) => {
+                self.config.default_save_dir = Some(dir);
+            }
+            UiCommand::UpdateUseServerTime(enabled) => {
+                self.config.use_server_time = enabled;
+                self.use_server_time_flag.store(enabled, Ordering::Relaxed);
+            }
+            UiCommand::UpdateProxySettings(proxy) => {
+                match build_http_client(&proxy) {
+                    Ok(new_client) => {
+                        self.client = new_client;
+                        self.bt_mgr.update_socks_proxy(proxy.bt_socks5_proxy_url());
+                        self.config.proxy = proxy;
+                    }
+                    Err(e) => {
+                        tracing::warn!("更新全局代理设置失败，保留当前客户端配置: {e}");
+                    }
+                }
+            }
+            UiCommand::UpdateYtDlpTools {
+                ytdlp_path,
+                ffmpeg_path,
+            } => {
+                self.config.ytdlp_path = ytdlp_path.filter(|p| !p.as_os_str().is_empty());
+                self.config.ffmpeg_path = ffmpeg_path.filter(|p| !p.as_os_str().is_empty());
+            }
+            UiCommand::MoveCategory { id, category_id } => {
+                if let Some(task) = self.tasks.get_mut(&id) {
+                    task.category_id = category_id;
+                    let _ = self.storage.upsert_task(task);
+                    let _ = self.event_tx.send(EngineEvent::TaskUpdated(task.clone()));
+                }
+            }
+            UiCommand::UpdateTaskMirrors { id, mirror_urls } => {
+                if let Some(task) = self.tasks.get_mut(&id) {
+                    let cleaned: Vec<String> = mirror_urls
+                        .into_iter()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty() && s != &task.url)
+                        .collect();
+                    task.mirror_urls = cleaned;
+                    let _ = self.storage.upsert_task(task);
+                    let _ = self.event_tx.send(EngineEvent::TaskUpdated(task.clone()));
+                }
+            }
+            UiCommand::Shutdown => {}
+        }
+    }
+
+    fn create_task_internal(&mut self, mut req: CreateTaskReq) -> CoreResult<DownloadTask> {
+        let trimmed_url = req.url.trim().to_string();
+        if trimmed_url.is_empty() {
+            return Err(CoreError::UnsupportedTarget("下载链接或种子路径不能为空".into()));
+        }
+
+        let is_ytdlp = req.ytdlp_format.is_some()
+            || req.headers.extra.contains_key(HEADER_EXTRA_YTDLP_FORMAT);
+        if let Some(fmt) = req.ytdlp_format.take() {
+            if !fmt.trim().is_empty() {
+                req.headers
+                    .extra
+                    .insert(HEADER_EXTRA_YTDLP_FORMAT.to_string(), fmt.trim().to_string());
+            }
+        }
+
+        let protocol = if is_ytdlp {
+            ProtocolKind::YtDlp
+        } else {
+            ProtocolKind::detect(&trimmed_url)
+        };
+        let mut ed2k_meta: Option<(u64, String)> = None;
+        let provisional_name = match protocol {
+            ProtocolKind::BitTorrent => req
+                .file_name
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| extract_provisional_bt_name(&trimmed_url)),
+            ProtocolKind::Ed2k => {
+                let parsed_ed2k = ParsedEd2kLink::parse(&trimmed_url)?;
+                ed2k_meta = Some((parsed_ed2k.file_size, parsed_ed2k.file_hash_hex.clone()));
+                req.file_name
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(parsed_ed2k.file_name)
+            }
+            ProtocolKind::Ftp => {
+                let parsed_ftp = ParsedFtpTarget::parse(&trimmed_url)?;
+                req.file_name
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or(parsed_ftp.file_name)
+                    .unwrap_or_else(|| format!("ftp_download_{}.bin", Utc::now().timestamp()))
+            }
+            ProtocolKind::YtDlp => req
+                .file_name
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("video_{}.mp4", Utc::now().timestamp())),
+            ProtocolKind::Http => {
+                let parsed = url::Url::parse(&trimmed_url)
+                    .map_err(|e| CoreError::InvalidUrl(trimmed_url.clone(), e))?;
+                if parsed.scheme() != "http" && parsed.scheme() != "https" {
+                    return Err(CoreError::UnsupportedTarget(trimmed_url));
+                }
+                req.file_name
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        parsed
+                            .path_segments()
+                            .and_then(|mut s| s.rfind(|seg| !seg.is_empty()))
+                            .map(|s| {
+                                percent_encoding::percent_decode_str(s)
+                                    .decode_utf8_lossy()
+                                    .into_owned()
+                            })
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| format!("download_{}.bin", Utc::now().timestamp()))
+                    })
+            }
+        };
+
+        let matched_cat = if protocol == ProtocolKind::BitTorrent {
+            self.storage
+                .list_categories()?
+                .into_iter()
+                .find(|c| c.id == "bt")
+                .unwrap_or(self.storage.match_category_for_file(&provisional_name)?)
+        } else if protocol == ProtocolKind::YtDlp {
+            let is_audio = req
+                .headers
+                .extra
+                .get(HEADER_EXTRA_YTDLP_FORMAT)
+                .is_some_and(|s| s.starts_with("ba"));
+            let target_cat = if is_audio { "music" } else { "video" };
+            self.storage
+                .list_categories()?
+                .into_iter()
+                .find(|c| c.id == target_cat)
+                .unwrap_or(self.storage.match_category_for_file(&provisional_name)?)
+        } else {
+            self.storage.match_category_for_file(&provisional_name)?
+        };
+
+        let category_id = req
+            .category_id
+            .clone()
+            .unwrap_or_else(|| matched_cat.id.clone());
+
+        let save_dir = req
+            .save_dir
+            .clone()
+            .or_else(|| self.config.default_save_dir.clone())
+            .unwrap_or(matched_cat.default_save_dir);
+
+        let safe_name = if protocol == ProtocolKind::BitTorrent {
+            provisional_name
+                .chars()
+                .map(|c| {
+                    if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                        '_'
+                    } else {
+                        c
+                    }
+                })
+                .collect::<String>()
+        } else {
+            sanitize_and_resolve_filename(&save_dir, &provisional_name)
+        };
+
+        let initial_status = if req.start_immediately {
+            TaskStatus::Queued
+        } else {
+            TaskStatus::Paused
+        };
+
+        let mut cleaned_mirrors = Vec::new();
+        for m in req.mirror_urls {
+            let t = m.trim().to_string();
+            if !t.is_empty() && t != trimmed_url && !cleaned_mirrors.contains(&t) {
+                cleaned_mirrors.push(t);
+            }
+        }
+
+        let (initial_total_size, initial_bt_hash) = match ed2k_meta {
+            Some((sz, hash_hex)) => (Some(sz), Some(hash_hex)),
+            None => (None, None),
+        };
+
+        let task = DownloadTask {
+            id: Uuid::new_v4(),
+            url: trimmed_url,
+            final_url: None,
+            file_name: safe_name,
+            save_dir,
+            category_id,
+            total_size: initial_total_size,
+            downloaded_size: 0,
+            status: initial_status,
+            accept_ranges: matches!(protocol, ProtocolKind::BitTorrent | ProtocolKind::Ed2k),
+            max_threads: req.max_threads.unwrap_or(8).clamp(1, 32),
+            etag: None,
+            last_modified: None,
+            headers: req.headers,
+            speed_limit_bps: None,
+            expected_checksum: req.expected_checksum,
+            error_message: None,
+            created_at: Utc::now().timestamp_millis(),
+            completed_at: None,
+            protocol,
+            mirror_urls: cleaned_mirrors,
+            bt_info_hash: initial_bt_hash,
+            uploaded_size: 0,
+            elapsed_ms: 0,
+        };
+
+        self.storage.upsert_task(&task)?;
+        self.tasks.insert(task.id, task.clone());
+        let _ = self.event_tx.send(EngineEvent::TaskAdded(task.clone()));
+
+        if req.start_immediately {
+            self.schedule_queued_tasks();
+        }
+
+        Ok(task)
+    }
+
+    fn pause_task(&mut self, id: TaskId) {
+        if let Some(rt) = self.active.get_mut(&id) {
+            rt.stop_intent = Some(StopIntent::Pause);
+            rt.cancel_token.cancel();
+            return;
+        }
+        if let Some(task) = self.tasks.get_mut(&id) {
+            if task.status == TaskStatus::Queued {
+                task.status = TaskStatus::Paused;
+                let _ = self.storage.upsert_task(task);
+                let _ = self.event_tx.send(EngineEvent::TaskUpdated(task.clone()));
+            }
+        }
+    }
+
+    fn resume_task(&mut self, id: TaskId) {
+        if self.active.contains_key(&id) {
+            return;
+        }
+        if let Some(task) = self.tasks.get_mut(&id) {
+            if matches!(task.status, TaskStatus::Paused | TaskStatus::Failed) {
+                task.status = TaskStatus::Queued;
+                task.error_message = None;
+                let _ = self.storage.upsert_task(task);
+                let _ = self.event_tx.send(EngineEvent::TaskUpdated(task.clone()));
+                self.schedule_queued_tasks();
+            }
+        }
+    }
+
+    fn redownload_task(&mut self, id: TaskId) {
+        if let Some(rt) = self.active.get_mut(&id) {
+            rt.stop_intent = Some(StopIntent::Redownload);
+            rt.cancel_token.cancel();
+            return;
+        }
+        self.finalize_redownload_task(id);
+    }
+
+    fn finalize_redownload_task(&mut self, id: TaskId) {
+        let found = if let Some(task) = self.tasks.get_mut(&id) {
+            let _ = std::fs::remove_file(task.temp_path());
+            let target = task.target_path();
+            if target.is_dir() && task.protocol == ProtocolKind::BitTorrent {
+                let _ = std::fs::remove_dir_all(&target);
+            } else {
+                let _ = std::fs::remove_file(&target);
+            }
+            let _ = self.storage.save_segments(id, 0, &[]);
+            if task.final_url.is_none() {
+                task.final_url = Some(task.url.clone());
+            }
+            task.total_size = None;
+            task.downloaded_size = 0;
+            task.uploaded_size = 0;
+            task.elapsed_ms = 0;
+            task.completed_at = None;
+            task.error_message = None;
+            task.etag = None;
+            task.last_modified = None;
+            task.status = TaskStatus::Queued;
+            let _ = self.storage.upsert_task(task);
+            let _ = self.event_tx.send(EngineEvent::TaskUpdated(task.clone()));
+            true
+        } else {
+            false
+        };
+        if found {
+            self.schedule_queued_tasks();
+        }
+    }
+
+    fn rename_task_internal(&mut self, id: TaskId, new_name: String) -> CoreResult<DownloadTask> {
+        if self.active.contains_key(&id) {
+            return Err(CoreError::Internal(
+                "任务正在下载中，请等待完成或暂停后再重命名".into(),
+            ));
+        }
+        let clean = new_name.trim();
+        if clean.is_empty() || clean == "." || clean == ".." {
+            return Err(CoreError::Internal("文件名不能为空".into()));
+        }
+        if clean.ends_with('.') || clean.ends_with(' ') {
+            return Err(CoreError::Internal(
+                "Windows 文件名不能以句点或空格结尾".into(),
+            ));
+        }
+        if clean.chars().any(|c| {
+            matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control()
+        }) {
+            return Err(CoreError::Internal(
+                "文件名不能包含 \\ / : * ? \" < > | 等非法字符".into(),
+            ));
+        }
+
+        let Some(task) = self.tasks.get_mut(&id) else {
+            return Err(CoreError::TaskNotFound(id));
+        };
+        if clean == task.file_name {
+            return Ok(task.clone());
+        }
+
+        let old_target = task.target_path();
+        let new_target = task.save_dir.join(clean);
+        let old_temp = task.temp_path();
+        let new_temp = task.save_dir.join(format!("{clean}.{TEMP_FILE_EXT}"));
+        let is_case_only = task.file_name.eq_ignore_ascii_case(clean);
+        if !is_case_only && (new_target.exists() || new_temp.exists()) {
+            return Err(CoreError::Internal(format!(
+                "目标目录下已存在同名文件“{clean}”"
+            )));
+        }
+
+        if old_target.exists() {
+            std::fs::rename(&old_target, &new_target)?;
+        }
+        if old_temp.exists() {
+            std::fs::rename(&old_temp, &new_temp)?;
+        }
+
+        task.file_name = clean.to_string();
+        if task.final_url.is_none() {
+            task.final_url = Some(task.url.clone());
+        }
+        if task.protocol != ProtocolKind::BitTorrent {
+            if let Ok(cat) = self.storage.match_category_for_file(&task.file_name) {
+                task.category_id = cat.id;
+            }
+        }
+        self.storage.upsert_task(task)?;
+        let _ = self.event_tx.send(EngineEvent::TaskUpdated(task.clone()));
+        Ok(task.clone())
+    }
+
+    fn cancel_or_remove_task(&mut self, id: TaskId, delete_file: bool) {
+        if let Some(rt) = self.active.get_mut(&id) {
+            rt.stop_intent = Some(StopIntent::Delete { delete_file });
+            rt.cancel_token.cancel();
+            return;
+        }
+        self.finalize_remove_task(id, delete_file);
+    }
+
+    fn finalize_remove_task(&mut self, id: TaskId, delete_file: bool) {
+        if let Some(task) = self.tasks.remove(&id) {
+            if delete_file {
+                delete_task_disk_files(&task);
+            }
+            let _ = self.storage.delete_task(id);
+            let _ = self.event_tx.send(EngineEvent::TaskRemoved(id));
+        }
+    }
+
+    fn schedule_queued_tasks(&mut self) {
+        while self.active.len() < self.config.max_concurrent_tasks {
+            let next_id = self
+                .tasks
+                .values()
+                .filter(|t| t.status == TaskStatus::Queued && !self.active.contains_key(&t.id))
+                .min_by_key(|t| t.created_at)
+                .map(|t| t.id);
+
+            let Some(task_id) = next_id else {
+                break;
+            };
+            self.start_task_execution(task_id);
+        }
+    }
+
+    fn start_task_execution(&mut self, task_id: TaskId) {
+        let Some(task) = self.tasks.get_mut(&task_id) else {
+            return;
+        };
+
+        task.status = TaskStatus::Probing;
+        task.error_message = None;
+        let _ = self.storage.upsert_task(task);
+        let _ = self.event_tx.send(EngineEvent::TaskUpdated(task.clone()));
+
+        let task_snapshot = task.clone();
+        let cancel_token = CancelToken::new();
+        let limiter = HierarchicalLimiter::new(
+            Arc::clone(&self.global_limiter),
+            task_snapshot.speed_limit_bps,
+        );
+
+        self.active.insert(
+            task_id,
+            ActiveRuntime {
+                cancel_token: cancel_token.clone(),
+                limiter: limiter.clone(),
+                progress_src: ProgressSource::None,
+                stop_intent: None,
+                last_sampled_bytes: task_snapshot.downloaded_size,
+                last_sampled_at: Instant::now(),
+                ema_speed_bps: 0.0,
+                transfer_started_at: None,
+            },
+        );
+
+        let client = self.client.clone();
+        let bt_mgr = self.bt_mgr.clone();
+        let storage = self.storage.clone();
+        let event_tx = self.event_tx.clone();
+        let self_tx = self.self_tx.clone();
+        let custom_ytdlp = self.config.ytdlp_path.clone();
+        let custom_ffmpeg = self.config.ffmpeg_path.clone();
+        let app_data_dir = self.config.app_data_dir.clone();
+        let proxy = self.config.proxy.clone();
+        let use_server_time_flag = Arc::clone(&self.use_server_time_flag);
+        let effective_limit = task_snapshot
+            .speed_limit_bps
+            .or(self.config.global_speed_limit_bps);
+
+        let ytdlp_progress = if task_snapshot.protocol == ProtocolKind::YtDlp {
+            let p = SharedYtDlpProgress::new();
+            if let Some(rt) = self.active.get_mut(&task_id) {
+                rt.progress_src = ProgressSource::YtDlp(Arc::clone(&p));
+            }
+            Some(p)
+        } else {
+            None
+        };
+
+        tokio::spawn(async move {
+            if task_snapshot.protocol == ProtocolKind::BitTorrent {
+                run_bt_task_lifecycle(
+                    bt_mgr,
+                    task_snapshot,
+                    cancel_token,
+                    event_tx,
+                    self_tx,
+                )
+                .await;
+            } else if task_snapshot.protocol == ProtocolKind::Ed2k {
+                run_ed2k_task_lifecycle(
+                    client,
+                    storage,
+                    task_snapshot,
+                    limiter,
+                    proxy.bt_socks5_proxy_url(),
+                    use_server_time_flag,
+                    cancel_token,
+                    event_tx,
+                    self_tx,
+                )
+                .await;
+            } else if let Some(yt_prog) = ytdlp_progress {
+                run_ytdlp_task_lifecycle(
+                    custom_ytdlp,
+                    custom_ffmpeg,
+                    app_data_dir,
+                    proxy,
+                    task_snapshot,
+                    effective_limit,
+                    use_server_time_flag.load(Ordering::Relaxed),
+                    yt_prog,
+                    cancel_token,
+                    event_tx,
+                    self_tx,
+                )
+                .await;
+            } else {
+                run_task_lifecycle(
+                    client,
+                    storage,
+                    task_snapshot,
+                    limiter,
+                    use_server_time_flag,
+                    cancel_token,
+                    event_tx,
+                    self_tx,
+                )
+                .await;
+            }
+        });
+    }
+
+    fn handle_internal_outcome(&mut self, outcome: InternalOutcome) {
+        match outcome {
+            InternalOutcome::Probed {
+                task_id,
+                final_url,
+                file_name,
+                save_dir,
+                category_id,
+                total_size,
+                accept_ranges,
+                etag,
+                last_modified,
+                bt_info_hash,
+                segments,
+                progress_src,
+            } => {
+                let (downloaded, _) = progress_src.current_snapshot();
+                let downloaded = if downloaded > 0 {
+                    downloaded
+                } else {
+                    segments.iter().map(Segment::downloaded).sum()
+                };
+                let mut reset_elapsed = false;
+                if let Some(rt) = self.active.get_mut(&task_id) {
+                    rt.progress_src = progress_src;
+                    rt.last_sampled_bytes = downloaded;
+                    rt.last_sampled_at = Instant::now();
+                    if rt.transfer_started_at.is_none() {
+                        rt.transfer_started_at = Some(Instant::now());
+                        reset_elapsed = downloaded == 0;
+                    }
+                }
+                if let Some(task) = self.tasks.get_mut(&task_id) {
+                    if reset_elapsed {
+                        task.elapsed_ms = 0;
+                    }
+                    task.final_url = Some(final_url);
+                    task.file_name = file_name;
+                    task.save_dir = save_dir;
+                    task.category_id = category_id;
+                    task.total_size = total_size;
+                    task.downloaded_size = downloaded;
+                    task.accept_ranges = accept_ranges;
+                    task.etag = etag;
+                    task.last_modified = last_modified;
+                    if bt_info_hash.is_some() {
+                        task.bt_info_hash = bt_info_hash;
+                    }
+                    task.status = TaskStatus::Downloading;
+                    let _ = self.storage.upsert_task(task);
+                    if !segments.is_empty() {
+                        let _ = self.storage.save_segments(task_id, downloaded, &segments);
+                    }
+                    let _ = self.event_tx.send(EngineEvent::TaskUpdated(task.clone()));
+                }
+            }
+            InternalOutcome::Verifying(task_id) => {
+                let added_ms = self
+                    .active
+                    .get_mut(&task_id)
+                    .map(|rt| rt.settle_transfer_elapsed_ms(true))
+                    .unwrap_or(0);
+                if let Some(task) = self.tasks.get_mut(&task_id) {
+                    if let Some(total) = task.total_size {
+                        task.downloaded_size = total;
+                    }
+                    task.elapsed_ms = task.elapsed_ms.saturating_add(added_ms);
+                    task.status = TaskStatus::Verifying;
+                    let _ = self.storage.upsert_task(task);
+                    let _ = self.event_tx.send(EngineEvent::TaskUpdated(task.clone()));
+                }
+            }
+            InternalOutcome::Finished {
+                task_id,
+                final_size,
+            } => {
+                let added_ms = if let Some(mut rt) = self.active.remove(&task_id) {
+                    let (_, segs) = rt.progress_src.current_snapshot();
+                    if !segs.is_empty() {
+                        let _ = self.storage.save_segments(task_id, final_size, &segs);
+                    }
+                    rt.settle_transfer_elapsed_ms(true)
+                } else {
+                    0
+                };
+                if let Some(task) = self.tasks.get_mut(&task_id) {
+                    task.downloaded_size = final_size;
+                    if task.total_size.is_none() {
+                        task.total_size = Some(final_size);
+                    }
+                    task.elapsed_ms = task.elapsed_ms.saturating_add(added_ms);
+                    if task.elapsed_ms == 0 && final_size > 0 {
+                        task.elapsed_ms = 1;
+                    }
+                    task.status = TaskStatus::Completed;
+                    task.completed_at = Some(Utc::now().timestamp_millis());
+                    task.error_message = None;
+                    let _ = self.storage.upsert_task(task);
+                    let _ = self.event_tx.send(EngineEvent::TaskUpdated(task.clone()));
+                }
+                self.schedule_queued_tasks();
+            }
+            InternalOutcome::Stopped {
+                task_id,
+                reason,
+                segments,
+            } => {
+                let (intent, added_ms) = match self.active.remove(&task_id) {
+                    Some(mut rt) => (rt.stop_intent, rt.settle_transfer_elapsed_ms(false)),
+                    None => (None, 0),
+                };
+
+                if let Some(StopIntent::Delete { delete_file }) = intent {
+                    self.finalize_remove_task(task_id, delete_file);
+                    self.schedule_queued_tasks();
+                    return;
+                }
+
+                if let Some(StopIntent::Redownload) = intent {
+                    self.finalize_redownload_task(task_id);
+                    return;
+                }
+
+                if let Some((downloaded, segs)) = segments {
+                    if !segs.is_empty() {
+                        let _ = self.storage.save_segments(task_id, downloaded, &segs);
+                    }
+                    if let Some(task) = self.tasks.get_mut(&task_id) {
+                        task.downloaded_size = downloaded;
+                    }
+                }
+
+                if let Some(task) = self.tasks.get_mut(&task_id) {
+                    task.elapsed_ms = task.elapsed_ms.saturating_add(added_ms);
+                    match (intent, reason) {
+                        (Some(StopIntent::Pause), _) | (_, StopReason::Paused) => {
+                            task.status = TaskStatus::Paused;
+                        }
+                        (_, StopReason::Failed(err_msg)) => {
+                            task.status = TaskStatus::Failed;
+                            task.error_message = Some(err_msg);
+                        }
+                    }
+                    let _ = self.storage.upsert_task(task);
+                    let _ = self.event_tx.send(EngineEvent::TaskUpdated(task.clone()));
+                }
+
+                self.schedule_queued_tasks();
+            }
+        }
+    }
+
+    fn emit_tick_snapshot(&mut self) {
+        if self.active.is_empty() {
+            if self.was_busy_last_tick {
+                self.was_busy_last_tick = false;
+                let _ = self.event_tx.send(EngineEvent::TickSnapshot {
+                    global_download_bps: 0,
+                    tasks: Vec::new(),
+                });
+            }
+            return;
+        }
+
+        self.was_busy_last_tick = true;
+        let now = Instant::now();
+        let mut global_bps: u64 = 0;
+        let mut snapshots = Vec::with_capacity(self.active.len());
+
+        for (&task_id, rt) in &mut self.active {
+            let (downloaded, segments, bt_extra, yt_extra) = match &rt.progress_src {
+                ProgressSource::BitTorrent(bt) => {
+                    let s = bt.snapshot();
+                    (
+                        s.downloaded_bytes,
+                        s.segments,
+                        Some((
+                            s.download_speed_bps,
+                            s.upload_speed_bps,
+                            s.connected_peers,
+                            s.total_bytes,
+                            s.uploaded_bytes,
+                        )),
+                        None,
+                    )
+                }
+                ProgressSource::YtDlp(yt) => {
+                    let s = yt.snapshot();
+                    if let Some(task) = self.tasks.get_mut(&task_id) {
+                        if s.total_bytes.is_some() {
+                            task.total_size = s.total_bytes;
+                        }
+                    }
+                    (
+                        s.downloaded_bytes,
+                        s.segments,
+                        None,
+                        Some((s.speed_bps, s.eta_seconds)),
+                    )
+                }
+                ProgressSource::Ed2k {
+                    table,
+                    connected_peers,
+                } => {
+                    let (dl, segs) = table.snapshot();
+                    let peers = connected_peers.load(Ordering::Relaxed);
+                    (dl, segs, Some((0, 0, peers, None, 0)), None)
+                }
+                other => {
+                    let (dl, segs) = other.current_snapshot();
+                    (dl, segs, None, None)
+                }
+            };
+
+            let dt = now
+                .saturating_duration_since(rt.last_sampled_at)
+                .as_secs_f64();
+
+            if dt >= 0.05 {
+                let delta_bytes = downloaded.saturating_sub(rt.last_sampled_bytes);
+                let instant_bps = delta_bytes as f64 / dt;
+                if rt.ema_speed_bps <= 1.0 {
+                    rt.ema_speed_bps = instant_bps;
+                } else {
+                    rt.ema_speed_bps = 0.3 * instant_bps + 0.7 * rt.ema_speed_bps;
+                }
+                rt.last_sampled_bytes = downloaded;
+                rt.last_sampled_at = now;
+            }
+
+            let mut speed_bps = rt.ema_speed_bps.max(0.0) as u64;
+            let mut upload_speed_bps = 0u64;
+            let mut connected_peers = None;
+
+            if let Some((bt_dl_bps, bt_ul_bps, peers, bt_total, uploaded_total)) = bt_extra {
+                if bt_dl_bps > speed_bps {
+                    speed_bps = bt_dl_bps;
+                }
+                upload_speed_bps = bt_ul_bps;
+                connected_peers = Some(peers);
+                if let Some(task) = self.tasks.get_mut(&task_id) {
+                    task.uploaded_size = uploaded_total;
+                    if task.total_size.is_none() && bt_total.is_some() {
+                        task.total_size = bt_total;
+                    }
+                }
+            }
+
+            global_bps = global_bps.saturating_add(speed_bps);
+
+            let total_size = self.tasks.get(&task_id).and_then(|t| t.total_size);
+            if let Some(task) = self.tasks.get_mut(&task_id) {
+                task.downloaded_size = downloaded;
+            }
+
+            let eta_seconds = if let Some((yt_speed, yt_eta)) = yt_extra {
+                if yt_speed > 0 {
+                    speed_bps = yt_speed;
+                    global_bps = global_bps.saturating_sub(rt.ema_speed_bps.max(0.0) as u64);
+                    global_bps = global_bps.saturating_add(yt_speed);
+                }
+                yt_eta.or_else(|| match (total_size, speed_bps > 0) {
+                    (Some(total), true) if total > downloaded => Some((total - downloaded) / speed_bps),
+                    (Some(_), true) => Some(0),
+                    _ => None,
+                })
+            } else {
+                match (total_size, speed_bps > 0) {
+                    (Some(total), true) if total > downloaded => Some((total - downloaded) / speed_bps),
+                    (Some(_), true) => Some(0),
+                    _ => None,
+                }
+            };
+
+            snapshots.push(TaskProgressRuntime {
+                task_id,
+                downloaded_size: downloaded,
+                total_size,
+                speed_bps,
+                upload_speed_bps,
+                connected_peers,
+                eta_seconds,
+                segments,
+            });
+        }
+
+        let _ = self.event_tx.send(EngineEvent::TickSnapshot {
+            global_download_bps: global_bps,
+            tasks: snapshots,
+        });
+    }
+
+    fn flush_active_segments_to_db(&self) {
+        for (&task_id, rt) in &self.active {
+            let (downloaded, segs) = rt.progress_src.current_snapshot();
+            if !segs.is_empty() {
+                let _ = self.storage.save_segments(task_id, downloaded, &segs);
+            }
+        }
+    }
+
+    async fn graceful_shutdown(&mut self) {
+        for (&task_id, rt) in &mut self.active {
+            rt.stop_intent = Some(StopIntent::Pause);
+            rt.cancel_token.cancel();
+            let added_ms = rt.settle_transfer_elapsed_ms(false);
+            let (downloaded, segs) = rt.progress_src.current_snapshot();
+            if !segs.is_empty() {
+                let _ = self.storage.save_segments(task_id, downloaded, &segs);
+            }
+            if let Some(task) = self.tasks.get_mut(&task_id) {
+                task.downloaded_size = downloaded;
+                task.elapsed_ms = task.elapsed_ms.saturating_add(added_ms);
+                task.status = TaskStatus::Paused;
+                let _ = self.storage.upsert_task(task);
+            }
+        }
+        self.active.clear();
+        self.bt_mgr.shutdown().await;
+    }
+}
+
+async fn run_bt_task_lifecycle(
+    bt_mgr: BtSessionManager,
+    task: DownloadTask,
+    cancel_token: CancelToken,
+    event_tx: UnboundedSender<EngineEvent>,
+    self_tx: UnboundedSender<ManagerEnvelope>,
+) {
+    let bt_progress = SharedBtProgress::new();
+    let progress_for_cb = Arc::clone(&bt_progress);
+    let self_tx_for_cb = self_tx.clone();
+    let task_for_cb = task.clone();
+
+    let res = execute_bt_download(
+        bt_mgr,
+        task.clone(),
+        Arc::clone(&bt_progress),
+        event_tx,
+        cancel_token,
+        move |resolved: BtResolvedMeta| {
+            let snap = progress_for_cb.snapshot();
+            let _ = self_tx_for_cb.send(ManagerEnvelope::Internal(InternalOutcome::Probed {
+                task_id: task_for_cb.id,
+                final_url: task_for_cb.url.clone(),
+                file_name: resolved.display_name,
+                save_dir: task_for_cb.save_dir.clone(),
+                category_id: task_for_cb.category_id.clone(),
+                total_size: resolved.total_bytes,
+                accept_ranges: true,
+                etag: None,
+                last_modified: None,
+                bt_info_hash: Some(resolved.info_hash),
+                segments: snap.segments,
+                progress_src: ProgressSource::BitTorrent(progress_for_cb),
+            }));
+        },
+    )
+    .await;
+
+    match res {
+        Ok(final_size) => {
+            if let Some((algo, expected_hex)) = &task.expected_checksum {
+                let target_file = task.target_path();
+                if target_file.is_file() {
+                    let _ = self_tx.send(ManagerEnvelope::Internal(InternalOutcome::Verifying(
+                        task.id,
+                    )));
+                    if let Err(err) =
+                        verify_file_checksum(target_file, *algo, expected_hex.clone()).await
+                    {
+                        let _ =
+                            self_tx.send(ManagerEnvelope::Internal(InternalOutcome::Stopped {
+                                task_id: task.id,
+                                reason: StopReason::Failed(err.to_string()),
+                                segments: None,
+                            }));
+                        return;
+                    }
+                }
+            }
+            let _ = self_tx.send(ManagerEnvelope::Internal(InternalOutcome::Finished {
+                task_id: task.id,
+                final_size,
+            }));
+        }
+        Err(CoreError::Cancelled) => {
+            let snap = bt_progress.snapshot();
+            let _ = self_tx.send(ManagerEnvelope::Internal(InternalOutcome::Stopped {
+                task_id: task.id,
+                reason: StopReason::Paused,
+                segments: Some((snap.downloaded_bytes, snap.segments)),
+            }));
+        }
+        Err(err) => {
+            let snap = bt_progress.snapshot();
+            let _ = self_tx.send(ManagerEnvelope::Internal(InternalOutcome::Stopped {
+                task_id: task.id,
+                reason: StopReason::Failed(err.to_string()),
+                segments: Some((snap.downloaded_bytes, snap.segments)),
+            }));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ed2k_task_lifecycle(
+    client: reqwest::Client,
+    storage: Storage,
+    mut task: DownloadTask,
+    limiter: HierarchicalLimiter,
+    socks_proxy: Option<String>,
+    use_server_time_flag: Arc<AtomicBool>,
+    cancel_token: CancelToken,
+    event_tx: UnboundedSender<EngineEvent>,
+    self_tx: UnboundedSender<ManagerEnvelope>,
+) {
+    let link = match ParsedEd2kLink::parse(&task.url) {
+        Ok(l) => l,
+        Err(e) => {
+            let _ = self_tx.send(ManagerEnvelope::Internal(InternalOutcome::Stopped {
+                task_id: task.id,
+                reason: StopReason::Failed(e.to_string()),
+                segments: None,
+            }));
+            return;
+        }
+    };
+
+    let existing_segments = storage.load_segments(task.id).unwrap_or_default();
+    let is_resuming = !existing_segments.is_empty() && task.temp_path().exists();
+
+    task.total_size = Some(link.file_size);
+    task.accept_ranges = true;
+    task.bt_info_hash = Some(link.file_hash_hex.clone());
+    task.final_url = Some(task.url.clone());
+
+    let temp_path = task.temp_path();
+    let segments = if is_resuming {
+        existing_segments
+    } else {
+        plan_initial_segments(link.file_size, true, task.max_threads)
+    };
+
+    let disk = match RandomAccessFile::open_or_create(temp_path.clone(), Some(link.file_size)).await
+    {
+        Ok(d) => d,
+        Err(e) => {
+            let _ = self_tx.send(ManagerEnvelope::Internal(InternalOutcome::Stopped {
+                task_id: task.id,
+                reason: StopReason::Failed(e.to_string()),
+                segments: None,
+            }));
+            return;
+        }
+    };
+
+    let seg_table = Arc::new(SharedSegmentTable::new(segments));
+    let connected_peers = Arc::new(AtomicU32::new(0));
+    let (_, normalized_segs) = seg_table.snapshot();
+
+    let _ = self_tx.send(ManagerEnvelope::Internal(InternalOutcome::Probed {
+        task_id: task.id,
+        final_url: task.url.clone(),
+        file_name: task.file_name.clone(),
+        save_dir: task.save_dir.clone(),
+        category_id: task.category_id.clone(),
+        total_size: Some(link.file_size),
+        accept_ranges: true,
+        etag: None,
+        last_modified: None,
+        bt_info_hash: Some(link.file_hash_hex.clone()),
+        segments: normalized_segs,
+        progress_src: ProgressSource::Ed2k {
+            table: Arc::clone(&seg_table),
+            connected_peers: Arc::clone(&connected_peers),
+        },
+    }));
+
+    if link.file_size > 0 {
+        let dl_res = execute_ed2k_download(
+            client,
+            task.clone(),
+            link.clone(),
+            Arc::clone(&seg_table),
+            disk,
+            limiter,
+            socks_proxy,
+            connected_peers,
+            event_tx.clone(),
+            cancel_token,
+        )
+        .await;
+
+        if let Err(err) = dl_res {
+            let snap = seg_table.snapshot();
+            let reason = match err {
+                CoreError::Cancelled => StopReason::Paused,
+                other => StopReason::Failed(other.to_string()),
+            };
+            let _ = self_tx.send(ManagerEnvelope::Internal(InternalOutcome::Stopped {
+                task_id: task.id,
+                reason,
+                segments: Some(snap),
+            }));
+            return;
+        }
+    }
+
+    let _ = self_tx.send(ManagerEnvelope::Internal(InternalOutcome::Verifying(
+        task.id,
+    )));
+
+    if let Err(err) = verify_ed2k_file_hash(
+        temp_path,
+        link.file_size,
+        link.file_hash,
+        link.part_hashes,
+    )
+    .await
+    {
+        let _ = self_tx.send(ManagerEnvelope::Internal(InternalOutcome::Stopped {
+            task_id: task.id,
+            reason: StopReason::Failed(err.to_string()),
+            segments: None,
+        }));
+        return;
+    }
+
+    finalize_verification_and_rename(
+        &task,
+        link.file_size,
+        &use_server_time_flag,
+        &event_tx,
+        &self_tx,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ytdlp_task_lifecycle(
+    custom_ytdlp: Option<PathBuf>,
+    custom_ffmpeg: Option<PathBuf>,
+    app_data_dir: Option<PathBuf>,
+    proxy: ProxySettings,
+    task: DownloadTask,
+    effective_speed_limit_bps: Option<u64>,
+    use_server_time: bool,
+    yt_progress: Arc<SharedYtDlpProgress>,
+    cancel_token: CancelToken,
+    event_tx: UnboundedSender<EngineEvent>,
+    self_tx: UnboundedSender<ManagerEnvelope>,
+) {
+    let Some(ytdlp_bin) =
+        resolve_tool_binary("yt-dlp", custom_ytdlp.as_deref(), app_data_dir.as_deref())
+    else {
+        let _ = self_tx.send(ManagerEnvelope::Internal(InternalOutcome::Stopped {
+            task_id: task.id,
+            reason: StopReason::Failed(
+                "尚未检测到 yt-dlp，请先在「视频解析 (yt-dlp)」面板点击一键下载或在全局设置指定路径"
+                    .into(),
+            ),
+            segments: None,
+        }));
+        return;
+    };
+    let ffmpeg_bin =
+        resolve_tool_binary("ffmpeg", custom_ffmpeg.as_deref(), app_data_dir.as_deref());
+    let temp_dir = app_data_dir
+        .unwrap_or_else(|| std::env::temp_dir().join("Neojet"))
+        .join("tmp");
+
+    let _ = self_tx.send(ManagerEnvelope::Internal(InternalOutcome::Probed {
+        task_id: task.id,
+        final_url: task.url.clone(),
+        file_name: task.file_name.clone(),
+        save_dir: task.save_dir.clone(),
+        category_id: task.category_id.clone(),
+        total_size: task.total_size,
+        accept_ranges: true,
+        etag: None,
+        last_modified: None,
+        bt_info_hash: None,
+        segments: Vec::new(),
+        progress_src: ProgressSource::YtDlp(Arc::clone(&yt_progress)),
+    }));
+
+    match execute_ytdlp_download(
+        ytdlp_bin,
+        ffmpeg_bin,
+        proxy,
+        temp_dir,
+        task.clone(),
+        effective_speed_limit_bps,
+        use_server_time,
+        Arc::clone(&yt_progress),
+        event_tx,
+        cancel_token,
+    )
+    .await
+    {
+        Ok((_resolved_path, resolved_name, final_size)) => {
+            if let Some(t) = {
+                let mut tmp = task.clone();
+                tmp.file_name = resolved_name.clone();
+                Some(tmp)
+            } {
+                let _ = self_tx.send(ManagerEnvelope::Internal(InternalOutcome::Probed {
+                    task_id: t.id,
+                    final_url: t.url.clone(),
+                    file_name: t.file_name.clone(),
+                    save_dir: t.save_dir.clone(),
+                    category_id: t.category_id.clone(),
+                    total_size: Some(final_size),
+                    accept_ranges: true,
+                    etag: None,
+                    last_modified: None,
+                    bt_info_hash: None,
+                    segments: yt_progress.snapshot().segments,
+                    progress_src: ProgressSource::YtDlp(Arc::clone(&yt_progress)),
+                }));
+            }
+            let _ = self_tx.send(ManagerEnvelope::Internal(InternalOutcome::Finished {
+                task_id: task.id,
+                final_size,
+            }));
+        }
+        Err(CoreError::Cancelled) => {
+            let snap = yt_progress.snapshot();
+            let _ = self_tx.send(ManagerEnvelope::Internal(InternalOutcome::Stopped {
+                task_id: task.id,
+                reason: StopReason::Paused,
+                segments: Some((snap.downloaded_bytes, snap.segments)),
+            }));
+        }
+        Err(err) => {
+            let snap = yt_progress.snapshot();
+            let _ = self_tx.send(ManagerEnvelope::Internal(InternalOutcome::Stopped {
+                task_id: task.id,
+                reason: StopReason::Failed(err.to_string()),
+                segments: Some((snap.downloaded_bytes, snap.segments)),
+            }));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_task_lifecycle(
+    client: reqwest::Client,
+    storage: Storage,
+    mut task: DownloadTask,
+    limiter: HierarchicalLimiter,
+    use_server_time_flag: Arc<AtomicBool>,
+    cancel_token: CancelToken,
+    event_tx: UnboundedSender<EngineEvent>,
+    self_tx: UnboundedSender<ManagerEnvelope>,
+) {
+    let existing_segments = storage.load_segments(task.id).unwrap_or_default();
+    let is_resuming = !existing_segments.is_empty() && task.temp_path().exists();
+
+    let probe = tokio::select! {
+        _ = cancel_token.cancelled() => {
+            let _ = self_tx.send(ManagerEnvelope::Internal(InternalOutcome::Stopped {
+                task_id: task.id,
+                reason: StopReason::Paused,
+                segments: None,
+            }));
+            return;
+        }
+        res = probe_task_sources(&client, &task.url, &task.mirror_urls, &task.headers) => {
+            match res {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = self_tx.send(ManagerEnvelope::Internal(InternalOutcome::Stopped {
+                        task_id: task.id,
+                        reason: StopReason::Failed(e.to_string()),
+                        segments: None,
+                    }));
+                    return;
+                }
+            }
+        }
+    };
+
+    // 若不是断点恢复，且尚未锁定过最终文件名（首次下载），才采纳服务端 Content-Disposition 给出的建议文件名
+    if !is_resuming && task.final_url.is_none() {
+        if let Some(suggested) = &probe.suggested_filename {
+            if !suggested.trim().is_empty() && suggested != &task.file_name {
+                task.file_name = sanitize_and_resolve_filename(&task.save_dir, suggested);
+                if let Ok(cat) = storage.match_category_for_file(&task.file_name) {
+                    task.category_id = cat.id;
+                }
+            }
+        }
+    }
+
+    // 校验续传一致性：若远程 ETag 或文件大小已改变，自动丢弃旧断点重新规划分片
+    let remote_changed = is_resuming
+        && ((task.etag.is_some() && probe.etag.is_some() && task.etag != probe.etag)
+            || (task.total_size.is_some() && task.total_size != probe.total_size));
+
+    task.final_url = Some(probe.final_url.clone());
+    task.total_size = probe.total_size;
+    task.accept_ranges = probe.accept_ranges;
+    task.etag = probe.etag.clone();
+    task.last_modified = probe.last_modified.clone();
+
+    if remote_changed {
+        let _ = std::fs::remove_file(task.temp_path());
+    }
+
+    let temp_path = task.temp_path();
+    let parsed_server_time = task
+        .last_modified
+        .as_deref()
+        .and_then(parse_server_timestamp);
+
+    if let Some(total_size) = probe.total_size {
+        let segments = if is_resuming && !remote_changed && probe.accept_ranges {
+            existing_segments
+        } else {
+            plan_initial_segments(total_size, probe.accept_ranges, task.max_threads)
+        };
+
+        let disk = match RandomAccessFile::open_or_create(temp_path.clone(), Some(total_size)).await
+        {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = self_tx.send(ManagerEnvelope::Internal(InternalOutcome::Stopped {
+                    task_id: task.id,
+                    reason: StopReason::Failed(e.to_string()),
+                    segments: None,
+                }));
+                return;
+            }
+        };
+
+        if use_server_time_flag.load(Ordering::Relaxed) {
+            if let Some(st) = parsed_server_time {
+                if let Err(e) = disk.apply_server_time(st).await {
+                    tracing::warn!("设置临时文件服务器时间失败: {e}");
+                }
+            }
+        }
+
+        let seg_table = Arc::new(SharedSegmentTable::new(segments.clone()));
+        let (_, normalized_segs) = seg_table.snapshot();
+
+        let _ = self_tx.send(ManagerEnvelope::Internal(InternalOutcome::Probed {
+            task_id: task.id,
+            final_url: probe.final_url,
+            file_name: task.file_name.clone(),
+            save_dir: task.save_dir.clone(),
+            category_id: task.category_id.clone(),
+            total_size: Some(total_size),
+            accept_ranges: probe.accept_ranges,
+            etag: probe.etag,
+            last_modified: probe.last_modified,
+            bt_info_hash: None,
+            segments: normalized_segs,
+            progress_src: ProgressSource::Segmented(Arc::clone(&seg_table)),
+        }));
+
+        if total_size > 0 {
+            let dl_res = execute_segmented_download(
+                client,
+                task.clone(),
+                Arc::clone(&seg_table),
+                disk,
+                limiter,
+                event_tx.clone(),
+                cancel_token,
+            )
+            .await;
+
+            if let Err(err) = dl_res {
+                let snap = seg_table.snapshot();
+                let reason = match err {
+                    CoreError::Cancelled => StopReason::Paused,
+                    other => StopReason::Failed(other.to_string()),
+                };
+                let _ = self_tx.send(ManagerEnvelope::Internal(InternalOutcome::Stopped {
+                    task_id: task.id,
+                    reason,
+                    segments: Some(snap),
+                }));
+                return;
+            }
+        }
+
+        finalize_verification_and_rename(
+            &task,
+            total_size,
+            &use_server_time_flag,
+            &event_tx,
+            &self_tx,
+        )
+        .await;
+    } else {
+        // 未知大小的流式单连接下载
+        let _ = std::fs::remove_file(&temp_path);
+        let disk = match RandomAccessFile::open_or_create(temp_path, None).await {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = self_tx.send(ManagerEnvelope::Internal(InternalOutcome::Stopped {
+                    task_id: task.id,
+                    reason: StopReason::Failed(e.to_string()),
+                    segments: None,
+                }));
+                return;
+            }
+        };
+
+        if use_server_time_flag.load(Ordering::Relaxed) {
+            if let Some(st) = parsed_server_time {
+                if let Err(e) = disk.apply_server_time(st).await {
+                    tracing::warn!("设置临时文件服务器时间失败: {e}");
+                }
+            }
+        }
+
+        let counter = Arc::new(AtomicU64::new(0));
+        let _ = self_tx.send(ManagerEnvelope::Internal(InternalOutcome::Probed {
+            task_id: task.id,
+            final_url: probe.final_url,
+            file_name: task.file_name.clone(),
+            save_dir: task.save_dir.clone(),
+            category_id: task.category_id.clone(),
+            total_size: None,
+            accept_ranges: false,
+            etag: probe.etag,
+            last_modified: probe.last_modified,
+            bt_info_hash: None,
+            segments: Vec::new(),
+            progress_src: ProgressSource::UnknownSize(Arc::clone(&counter)),
+        }));
+
+        match execute_unknown_size_download(client, task.clone(), counter, disk, limiter, cancel_token)
+            .await
+        {
+            Ok(final_bytes) => {
+                finalize_verification_and_rename(
+                    &task,
+                    final_bytes,
+                    &use_server_time_flag,
+                    &event_tx,
+                    &self_tx,
+                )
+                .await;
+            }
+            Err(CoreError::Cancelled) => {
+                let _ = self_tx.send(ManagerEnvelope::Internal(InternalOutcome::Stopped {
+                    task_id: task.id,
+                    reason: StopReason::Paused,
+                    segments: None,
+                }));
+            }
+            Err(other) => {
+                let _ = self_tx.send(ManagerEnvelope::Internal(InternalOutcome::Stopped {
+                    task_id: task.id,
+                    reason: StopReason::Failed(other.to_string()),
+                    segments: None,
+                }));
+            }
+        }
+    }
+}
+
+async fn finalize_verification_and_rename(
+    task: &DownloadTask,
+    final_size: u64,
+    use_server_time_flag: &AtomicBool,
+    event_tx: &UnboundedSender<EngineEvent>,
+    self_tx: &UnboundedSender<ManagerEnvelope>,
+) {
+    let _ = self_tx.send(ManagerEnvelope::Internal(InternalOutcome::Verifying(
+        task.id,
+    )));
+
+    let temp_path = task.temp_path();
+    if let Some((algo, expected_hex)) = &task.expected_checksum {
+        if let Err(err) = verify_file_checksum(temp_path.clone(), *algo, expected_hex.clone()).await
+        {
+            let _ = self_tx.send(ManagerEnvelope::Internal(InternalOutcome::Stopped {
+                task_id: task.id,
+                reason: StopReason::Failed(err.to_string()),
+                segments: None,
+            }));
+            return;
+        }
+    }
+
+    let server_time_opt = use_server_time_flag
+        .load(Ordering::Relaxed)
+        .then(|| {
+            task.last_modified
+                .as_deref()
+                .and_then(parse_server_timestamp)
+        })
+        .flatten();
+
+    let target_path = task.target_path();
+    let rename_res = tokio::task::spawn_blocking(move || {
+        if target_path.exists() {
+            std::fs::remove_file(&target_path)?;
+        }
+        std::fs::rename(&temp_path, &target_path)?;
+
+        let mut applied_server_time = false;
+        if let Some(st) = server_time_opt {
+            match apply_server_file_time(&target_path, st) {
+                Ok(()) => applied_server_time = true,
+                Err(e) => tracing::warn!("应用服务器文件时间失败 ({:?}): {e}", target_path),
+            }
+        }
+        Ok::<bool, std::io::Error>(applied_server_time)
+    })
+    .await;
+
+    match rename_res {
+        Ok(Ok(applied_server_time)) => {
+            if applied_server_time {
+                let _ = event_tx.send(EngineEvent::WorkerLog {
+                    task_id: task.id,
+                    worker_id: 0,
+                    timestamp: Utc::now().timestamp_millis(),
+                    level: LogLevel::Info,
+                    message: format!(
+                        "已按服务器时间设置本地文件创建与修改时间 ({})",
+                        task.last_modified.as_deref().unwrap_or("--")
+                    ),
+                });
+            }
+            let _ = self_tx.send(ManagerEnvelope::Internal(InternalOutcome::Finished {
+                task_id: task.id,
+                final_size,
+            }));
+        }
+        Ok(Err(io_err)) => {
+            let _ = self_tx.send(ManagerEnvelope::Internal(InternalOutcome::Stopped {
+                task_id: task.id,
+                reason: StopReason::Failed(format!("重命名最终文件失败: {io_err}")),
+                segments: None,
+            }));
+        }
+        Err(join_err) => {
+            let _ = self_tx.send(ManagerEnvelope::Internal(InternalOutcome::Stopped {
+                task_id: task.id,
+                reason: StopReason::Failed(format!("重命名线程崩溃: {join_err}")),
+                segments: None,
+            }));
+        }
+    }
+}
+
+async fn check_task_update_async(
+    client: &reqwest::Client,
+    task: &DownloadTask,
+) -> CoreResult<TaskUpdateCheckResult> {
+    match task.protocol {
+        ProtocolKind::BitTorrent => Ok(TaskUpdateCheckResult {
+            status: TaskUpdateStatus::NotApplicable,
+            summary: "BT / 磁力任务由 InfoHash 哈希值唯一决定内容，文件固定不变，无需检查更新。"
+                .into(),
+            remote_size: task.total_size,
+            remote_last_modified: None,
+            remote_etag: None,
+        }),
+        ProtocolKind::Ed2k => Ok(TaskUpdateCheckResult {
+            status: TaskUpdateStatus::NotApplicable,
+            summary: "eD2k 电驴任务由 MD4 文件哈希唯一决定内容，文件固定不变，无需检查更新。"
+                .into(),
+            remote_size: task.total_size,
+            remote_last_modified: None,
+            remote_etag: None,
+        }),
+        ProtocolKind::YtDlp => Ok(TaskUpdateCheckResult {
+            status: TaskUpdateStatus::NotApplicable,
+            summary: "流媒体解析任务无静态文件校验头；如需重新抓取最新流媒体内容，可直接点击「重新下载」。"
+                .into(),
+            remote_size: task.total_size,
+            remote_last_modified: None,
+            remote_etag: None,
+        }),
+        ProtocolKind::Http | ProtocolKind::Ftp => {
+            let probe =
+                probe_task_sources(client, &task.url, &task.mirror_urls, &task.headers).await?;
+            Ok(evaluate_probe_update(task, &probe))
+        }
+    }
+}
+
+fn evaluate_probe_update(task: &DownloadTask, probe: &ProbeMetadata) -> TaskUpdateCheckResult {
+    let mut comparable_fields: usize = 0;
+    let mut reasons: Vec<&'static str> = Vec::new();
+
+    if let (Some(local_etag), Some(remote_etag)) = (&task.etag, &probe.etag) {
+        comparable_fields += 1;
+        if local_etag.trim() != remote_etag.trim() {
+            reasons.push("ETag 校验标已变更");
+        }
+    }
+
+    if let (Some(local_lm), Some(remote_lm)) = (&task.last_modified, &probe.last_modified) {
+        comparable_fields += 1;
+        let changed = match (
+            parse_server_timestamp(local_lm),
+            parse_server_timestamp(remote_lm),
+        ) {
+            (Some(lt), Some(rt)) => lt != rt,
+            _ => local_lm.trim() != remote_lm.trim(),
+        };
+        if changed {
+            reasons.push("服务器文件时间已更新");
+        }
+    }
+
+    let local_size = task
+        .total_size
+        .or_else(|| (task.downloaded_size > 0).then_some(task.downloaded_size));
+    if let (Some(l_sz), Some(r_sz)) = (local_size, probe.total_size) {
+        comparable_fields += 1;
+        if l_sz != r_sz {
+            reasons.push("远程文件大小已变化");
+        }
+    }
+
+    let (status, summary) = if !reasons.is_empty() {
+        (
+            TaskUpdateStatus::Updated,
+            format!(
+                "检测到服务器文件有更新（{}），可点击「立即重新下载」更新本地文件。",
+                reasons.join("、")
+            ),
+        )
+    } else if comparable_fields == 0 {
+        (
+            TaskUpdateStatus::Indeterminate,
+            "服务器未返回 ETag、修改时间或文件大小，无法自动判断远程文件是否更新。".into(),
+        )
+    } else {
+        (
+            TaskUpdateStatus::UpToDate,
+            "当前本地文件与服务器版本一致，已是最新版本。".into(),
+        )
+    };
+
+    TaskUpdateCheckResult {
+        status,
+        summary,
+        remote_size: probe.total_size,
+        remote_last_modified: probe.last_modified.clone(),
+        remote_etag: probe.etag.clone(),
+    }
+}
+
+fn collect_task_disk_targets(task: &DownloadTask) -> Vec<(PathBuf, bool)> {
+    let mut targets: Vec<(PathBuf, bool)> = Vec::new();
+    let temp = task.temp_path();
+    targets.push((temp, false));
+
+    let target = task.target_path();
+    let target_is_dir = target.is_dir();
+    targets.push((target, target_is_dir));
+
+    if task.protocol == ProtocolKind::YtDlp {
+        let stem = sanitize_ytdlp_stem(&task.file_name);
+        let stem_dot = format!("{stem}.");
+        let name_dot = format!("{}.", task.file_name);
+        let temp_prefix = format!("{stem}.temp.");
+        let frag_prefix = format!("{stem}.f");
+
+        if let Ok(entries) = std::fs::read_dir(&task.save_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !name.starts_with(&stem_dot) && !name.starts_with(&name_dot) {
+                    continue;
+                }
+                let is_temp_artifact = name.ends_with(".part")
+                    || name.ends_with(".ytdl")
+                    || name.contains(".part-Frag")
+                    || name.starts_with(&temp_prefix)
+                    || name.strip_prefix(&frag_prefix).is_some_and(|rest| {
+                        rest.starts_with(|c: char| c.is_ascii_digit()) && rest.contains('.')
+                    });
+                if is_temp_artifact && !targets.iter().any(|(p, _)| p == &path) {
+                    targets.push((path, false));
+                }
+            }
+        }
+    }
+
+    targets
+}
+
+fn try_remove_path(path: &PathBuf, is_dir: bool) -> Result<(), std::io::Error> {
+    if is_dir || path.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    }
+}
+
+fn delete_task_disk_files(task: &DownloadTask) {
+    let mut pending_retry: Vec<(PathBuf, bool)> = Vec::new();
+    for (path, is_dir) in collect_task_disk_targets(task) {
+        match try_remove_path(&path, is_dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::warn!(
+                    "删除任务磁盘文件暂时失败 ({})，将后台重试: {err}",
+                    path.display()
+                );
+                pending_retry.push((path, is_dir));
+            }
+        }
+    }
+
+    if !pending_retry.is_empty() {
+        tokio::spawn(async move {
+            for attempt in 1..=5 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let mut still_pending = Vec::new();
+                for (path, is_dir) in pending_retry {
+                    match try_remove_path(&path, is_dir) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) => {
+                            if attempt == 5 {
+                                tracing::warn!(
+                                    "彻底删除任务磁盘文件重试 5 次后仍失败 ({}): {err}",
+                                    path.display()
+                                );
+                            }
+                            still_pending.push((path, is_dir));
+                        }
+                    }
+                }
+                if still_pending.is_empty() {
+                    break;
+                }
+                pending_retry = still_pending;
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ytdlp_permanent_delete_cleans_only_matching_artifacts() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let save_dir = dir.path().to_path_buf();
+
+        let files_to_remove = [
+            "sample.mp4",
+            "sample.mp4.part",
+            "sample.mp4.ytdl",
+            "sample.mp4.part-Frag3",
+            "sample.f137.mp4",
+            "sample.f140.m4a",
+            "sample.temp.mkv",
+        ];
+        let files_to_keep = ["sample 2.mp4", "sample_backup.mp4", "other.mp4.part"];
+
+        for f in files_to_remove.iter().chain(files_to_keep.iter()) {
+            std::fs::write(save_dir.join(f), b"data").expect("write fixture");
+        }
+
+        let task = DownloadTask {
+            id: Uuid::new_v4(),
+            url: "https://example.com/watch?v=1".into(),
+            final_url: None,
+            file_name: "sample.mp4".into(),
+            save_dir: save_dir.clone(),
+            category_id: "video".into(),
+            total_size: None,
+            downloaded_size: 0,
+            status: TaskStatus::Paused,
+            accept_ranges: true,
+            max_threads: 4,
+            etag: None,
+            last_modified: None,
+            headers: RequestHeaders::default(),
+            speed_limit_bps: None,
+            expected_checksum: None,
+            error_message: None,
+            created_at: 0,
+            completed_at: None,
+            protocol: ProtocolKind::YtDlp,
+            mirror_urls: Vec::new(),
+            bt_info_hash: None,
+            uploaded_size: 0,
+            elapsed_ms: 0,
+        };
+
+        delete_task_disk_files(&task);
+
+        for f in files_to_remove {
+            assert!(
+                !save_dir.join(f).exists(),
+                "yt-dlp 关联临时/目标文件应被彻底删除: {f}"
+            );
+        }
+        for f in files_to_keep {
+            assert!(
+                save_dir.join(f).exists(),
+                "无关文件绝不应被误删: {f}"
+            );
+        }
+    }
+}
