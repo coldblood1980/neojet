@@ -1,6 +1,6 @@
 # Neojet
 
-基于 **Rust + GPUI Kit** 复刻经典 **FlashGet（网际快车 1.x）** 的现代原生多线程下载器。
+基于 **Rust + GPUI Kit的现代原生多线程下载器。
 
 完整设计方案详见：[docs/neojet_design_spec.md](docs/neojet_design_spec.md)。
 
