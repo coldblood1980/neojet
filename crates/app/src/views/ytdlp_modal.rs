@@ -271,11 +271,22 @@ pub fn open_ytdlp_dialog(
         } else if ytdlp_ready {
             let ver = env.ytdlp_version.as_deref().unwrap_or("已就绪");
             let ff_missing = env.ffmpeg_path.is_none();
+            let ff_hint = env
+                .ffmpeg_version
+                .as_deref()
+                .and_then(neojet_core::ytdlp_driver::evaluate_ffmpeg_version_hint);
             let ff_txt = if ff_missing {
-                "FFmpeg: 未检测到（当前使用单文件直出格式）"
+                "FFmpeg: 未检测到（当前使用单文件直出，推荐 FFmpeg 7.1+）".to_string()
+            } else if let Some(ff_ver) = env.ffmpeg_version.as_deref() {
+                if ff_hint.is_some() {
+                    format!("FFmpeg {ff_ver}（版本偏旧，建议升级至 7.1+）")
+                } else {
+                    format!("FFmpeg {ff_ver}（支持 1080p/4K 音视频合并）")
+                }
             } else {
-                "FFmpeg: 已检测到（支持 1080p/4K 音视频合并）"
+                "FFmpeg: 已检测到（支持 1080p/4K 音视频合并）".to_string()
             };
+            let ff_warn = ff_missing || ff_hint.is_some();
             let mut bar = h_flex()
                 .w_full()
                 .p_2()
@@ -299,11 +310,11 @@ pub fn open_ytdlp_dialog(
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(if ff_missing { warning } else { muted })
+                                .text_color(if ff_warn { warning } else { muted })
                                 .child(ff_txt),
                         ),
                 );
-            if ff_missing {
+            if ff_warn {
                 bar = bar.child(
                     Button::new("goto-ffmpeg-settings")
                         .outline()

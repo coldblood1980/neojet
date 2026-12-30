@@ -1,12 +1,14 @@
 use crate::bt_driver::{
-    execute_bt_download, extract_provisional_bt_name, BtResolvedMeta, BtSessionManager,
-    SharedBtProgress,
+    execute_bt_download, extract_provisional_bt_name, fetch_tracker_subscription_list,
+    BtResolvedMeta, BtSessionManager, SharedBtProgress,
 };
 use crate::disk::{
     apply_server_file_time, parse_server_timestamp, sanitize_and_resolve_filename,
     verify_file_checksum, RandomAccessFile,
 };
-use crate::ed2k_driver::{execute_ed2k_download, verify_ed2k_file_hash, ParsedEd2kLink};
+use crate::ed2k_driver::{
+    execute_ed2k_download, sync_ed2k_remote_sources, verify_ed2k_file_hash, ParsedEd2kLink,
+};
 use crate::error::{CoreError, CoreResult};
 use crate::ftp_driver::ParsedFtpTarget;
 use crate::http_driver::{
@@ -39,6 +41,8 @@ pub struct ManagerConfig {
     pub default_save_dir: Option<PathBuf>,
     pub bt_session_dir: Option<PathBuf>,
     pub disable_bt_dht: bool,
+    pub bt_extra_trackers: Vec<String>,
+    pub ed2k_config: Option<Ed2kRuntimeConfig>,
     pub proxy: ProxySettings,
     pub ytdlp_path: Option<PathBuf>,
     pub ffmpeg_path: Option<PathBuf>,
@@ -54,6 +58,8 @@ impl Default for ManagerConfig {
             default_save_dir: None,
             bt_session_dir: None,
             disable_bt_dht: false,
+            bt_extra_trackers: Vec::new(),
+            ed2k_config: None,
             proxy: ProxySettings::no_proxy(),
             ytdlp_path: None,
             ffmpeg_path: None,
@@ -88,6 +94,15 @@ enum ManagerEnvelope {
     CheckTaskUpdate {
         id: TaskId,
         reply: oneshot::Sender<CoreResult<TaskUpdateCheckResult>>,
+    },
+    FetchTrackerSubscription {
+        url: String,
+        reply: oneshot::Sender<CoreResult<Vec<String>>>,
+    },
+    SyncEd2kSources {
+        server_met_urls: Vec<String>,
+        nodes_dat_urls: Vec<String>,
+        reply: oneshot::Sender<Ed2kSyncReport>,
     },
     Internal(InternalOutcome),
 }
@@ -285,6 +300,32 @@ impl EngineHandle {
         rx.await
             .map_err(|_| CoreError::Internal("下载引擎未响应".into()))?
     }
+
+    pub async fn fetch_tracker_subscription(&self, url: String) -> CoreResult<Vec<String>> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ManagerEnvelope::FetchTrackerSubscription { url, reply: tx })
+            .map_err(|_| CoreError::Internal("下载引擎已关闭".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Internal("下载引擎未响应".into()))?
+    }
+
+    pub async fn sync_ed2k_sources(
+        &self,
+        server_met_urls: Vec<String>,
+        nodes_dat_urls: Vec<String>,
+    ) -> CoreResult<Ed2kSyncReport> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ManagerEnvelope::SyncEd2kSources {
+                server_met_urls,
+                nodes_dat_urls,
+                reply: tx,
+            })
+            .map_err(|_| CoreError::Internal("下载引擎已关闭".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Internal("下载引擎未响应".into()))
+    }
 }
 
 impl DownloadManager {
@@ -317,6 +358,7 @@ impl DownloadManager {
             config.disable_bt_dht,
             config.proxy.bt_socks5_proxy_url(),
         );
+        bt_mgr.set_extra_trackers(config.bt_extra_trackers.clone());
 
         let mgr = Self {
             storage,
@@ -451,6 +493,29 @@ impl DownloadManager {
                                 let _ = reply.send(res);
                             });
                         }
+                        ManagerEnvelope::FetchTrackerSubscription { url, reply } => {
+                            let client = self.client.clone();
+                            tokio::spawn(async move {
+                                let res = fetch_tracker_subscription_list(&client, &url).await;
+                                let _ = reply.send(res);
+                            });
+                        }
+                        ManagerEnvelope::SyncEd2kSources {
+                            server_met_urls,
+                            nodes_dat_urls,
+                            reply,
+                        } => {
+                            let client = self.client.clone();
+                            tokio::spawn(async move {
+                                let report = sync_ed2k_remote_sources(
+                                    &client,
+                                    &server_met_urls,
+                                    &nodes_dat_urls,
+                                )
+                                .await;
+                                let _ = reply.send(report);
+                            });
+                        }
                         ManagerEnvelope::Internal(outcome) => self.handle_internal_outcome(outcome),
                     }
                 }
@@ -543,6 +608,13 @@ impl DownloadManager {
             } => {
                 self.config.ytdlp_path = ytdlp_path.filter(|p| !p.as_os_str().is_empty());
                 self.config.ffmpeg_path = ffmpeg_path.filter(|p| !p.as_os_str().is_empty());
+            }
+            UiCommand::UpdateBtTrackers(trackers) => {
+                self.config.bt_extra_trackers = trackers.clone();
+                self.bt_mgr.set_extra_trackers(trackers);
+            }
+            UiCommand::UpdateEd2kConfig(cfg) => {
+                self.config.ed2k_config = Some(cfg);
             }
             UiCommand::MoveCategory { id, category_id } => {
                 if let Some(task) = self.tasks.get_mut(&id) {
@@ -954,6 +1026,7 @@ impl DownloadManager {
         let custom_ffmpeg = self.config.ffmpeg_path.clone();
         let app_data_dir = self.config.app_data_dir.clone();
         let proxy = self.config.proxy.clone();
+        let ed2k_config = self.config.ed2k_config.clone();
         let use_server_time_flag = Arc::clone(&self.use_server_time_flag);
         let effective_limit = task_snapshot
             .speed_limit_bps
@@ -986,6 +1059,7 @@ impl DownloadManager {
                     task_snapshot,
                     limiter,
                     proxy.bt_socks5_proxy_url(),
+                    ed2k_config,
                     use_server_time_flag,
                     cancel_token,
                     event_tx,
@@ -1435,6 +1509,7 @@ async fn run_ed2k_task_lifecycle(
     mut task: DownloadTask,
     limiter: HierarchicalLimiter,
     socks_proxy: Option<String>,
+    ed2k_config: Option<Ed2kRuntimeConfig>,
     use_server_time_flag: Arc<AtomicBool>,
     cancel_token: CancelToken,
     event_tx: UnboundedSender<EngineEvent>,
@@ -1511,6 +1586,7 @@ async fn run_ed2k_task_lifecycle(
             disk,
             limiter,
             socks_proxy,
+            ed2k_config,
             connected_peers,
             event_tx.clone(),
             cancel_token,

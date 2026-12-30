@@ -62,7 +62,7 @@ pub mod tokio_util_cancel {
 }
 
 const DEFAULT_USER_AGENT: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Neojet/0.2.0";
+    concat!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Neojet/", env!("CARGO_PKG_VERSION"));
 const MAX_SEGMENT_RETRIES: u8 = 5;
 
 #[derive(Debug, Clone)]

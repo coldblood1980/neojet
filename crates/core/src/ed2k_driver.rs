@@ -10,7 +10,8 @@ use crate::protocol::{EngineEvent, LogLevel};
 use bytes::Bytes;
 use chrono::Utc;
 use encoding_rs::GBK;
-use flate2::read::ZlibDecoder;
+use flate2::read::{GzDecoder, ZlibDecoder};
+use futures_util::StreamExt;
 use percent_encoding::percent_decode_str;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
@@ -20,7 +21,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::Notify;
 
@@ -79,13 +80,24 @@ const CT_SERVER_FLAGS: u8 = 0x20;
 const CT_EMULE_VERSION: u8 = 0xFB;
 const EMULE_COMPAT_VERSION: u32 = 0x003C_0000;
 
-/// 内置经典公共 eD2k 引导服务器（仅在非纯本地回环源时按需使用）
+/// 内置经典公共 eD2k 引导服务器（仅在未显式传入 `Ed2kRuntimeConfig` 且非纯本地回环源时兜底使用）
 const DEFAULT_PUBLIC_ED2K_SERVERS: &[&str] = &[
     "45.82.80.155:5687",
     "91.208.162.87:4232",
     "145.239.2.134:4661",
     "176.123.5.89:4725",
 ];
+
+const MAX_REMOTE_ED2K_FETCH_BYTES: usize = 8 * 1024 * 1024;
+const MAX_REMOTE_ED2K_GUNZIP_BYTES: u64 = 16 * 1024 * 1024;
+
+// Kademlia2 协议常量
+const OP_KADEMLIAHEADER: u8 = 0xE4;
+const OP_KADEMLIAPACKEDPROT: u8 = 0xE5;
+const KADEMLIA2_REQ: u8 = 0x21;
+const KADEMLIA2_RES: u8 = 0x29;
+const KADEMLIA2_SEARCH_SOURCE_REQ: u8 = 0x33;
+const KADEMLIA2_SEARCH_RES: u8 = 0x3B;
 
 // ---------------------------------------------------------------------------
 // RFC 1320 MD4 纯 Rust 实现（零外部依赖）
@@ -597,7 +609,12 @@ struct ResolvedEd2kSources {
     web_seeds: Vec<String>,
 }
 
-fn collect_ed2k_sources(link: &ParsedEd2kLink, mirror_urls: &[String]) -> ResolvedEd2kSources {
+fn collect_ed2k_sources(
+    link: &ParsedEd2kLink,
+    mirror_urls: &[String],
+    ed2k_cfg: Option<&Ed2kRuntimeConfig>,
+    only_loopback_global: bool,
+) -> ResolvedEd2kSources {
     let mut out = ResolvedEd2kSources::default();
     let push_unique = |list: &mut Vec<String>, val: String| {
         if !val.is_empty() && !list.contains(&val) {
@@ -650,19 +667,864 @@ fn collect_ed2k_sources(link: &ParsedEd2kLink, mirror_urls: &[String]) -> Resolv
         }
     }
 
-    let has_any = !out.servers.is_empty() || !out.peers.is_empty() || !out.web_seeds.is_empty();
-    let only_loopback = has_any
-        && out.servers.iter().all(|s| is_loopback_endpoint(s))
-        && out.peers.iter().all(|p| is_loopback_endpoint(p))
-        && out.web_seeds.iter().all(|w| is_loopback_url(w));
+    match ed2k_cfg {
+        Some(cfg) => {
+            for srv in &cfg.servers {
+                if let Ok(ep) = validate_ed2k_server_entry(srv) {
+                    if !only_loopback_global || is_loopback_endpoint(&ep) {
+                        push_unique(&mut out.servers, ep);
+                    }
+                }
+            }
+        }
+        None => {
+            let has_any =
+                !out.servers.is_empty() || !out.peers.is_empty() || !out.web_seeds.is_empty();
+            let only_loopback = has_any
+                && out.servers.iter().all(|s| is_loopback_endpoint(s))
+                && out.peers.iter().all(|p| is_loopback_endpoint(p))
+                && out.web_seeds.iter().all(|w| is_loopback_url(w));
 
-    if !only_loopback {
-        for srv in DEFAULT_PUBLIC_ED2K_SERVERS {
-            push_unique(&mut out.servers, (*srv).to_string());
+            if !only_loopback {
+                for srv in DEFAULT_PUBLIC_ED2K_SERVERS {
+                    push_unique(&mut out.servers, (*srv).to_string());
+                }
+            }
         }
     }
 
     out
+}
+
+fn maybe_gunzip_bytes(raw: &[u8]) -> CoreResult<Vec<u8>> {
+    if raw.len() >= 2 && raw[0] == 0x1F && raw[1] == 0x8B {
+        let mut decoder = GzDecoder::new(raw).take(MAX_REMOTE_ED2K_GUNZIP_BYTES + 1);
+        let mut out = Vec::new();
+        decoder
+            .read_to_end(&mut out)
+            .map_err(|e| CoreError::Ed2k(format!("gzip 解压失败: {e}")))?;
+        if out.len() as u64 > MAX_REMOTE_ED2K_GUNZIP_BYTES {
+            return Err(CoreError::Ed2k("解压后的文件超过 16 MB 上限".into()));
+        }
+        Ok(out)
+    } else {
+        Ok(raw.to_vec())
+    }
+}
+
+struct ByteCursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ByteCursor<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
+    fn read_u8(&mut self) -> Option<u8> {
+        let b = *self.data.get(self.pos)?;
+        self.pos += 1;
+        Some(b)
+    }
+
+    fn read_u16_le(&mut self) -> Option<u16> {
+        let s = self.data.get(self.pos..self.pos + 2)?;
+        self.pos += 2;
+        Some(u16::from_le_bytes([s[0], s[1]]))
+    }
+
+    fn read_u32_le(&mut self) -> Option<u32> {
+        let s = self.data.get(self.pos..self.pos + 4)?;
+        self.pos += 4;
+        Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    fn read_bytes(&mut self, len: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(len)?;
+        let s = self.data.get(self.pos..end)?;
+        self.pos = end;
+        Some(s)
+    }
+}
+
+fn looks_like_html(bytes: &[u8]) -> bool {
+    let sample_len = bytes.len().min(512);
+    let sample = String::from_utf8_lossy(&bytes[..sample_len]).to_ascii_lowercase();
+    sample.contains("<!doctype html") || sample.contains("<html")
+}
+
+fn decode_ed2k_tag_string(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.trim().to_string(),
+        Err(_) => GBK.decode(bytes).0.trim().to_string(),
+    }
+}
+
+/// 解析二进制 `server.met` 服务器列表（自动兼容 gzip 压缩、compact `0x80` Tag、`TAGTYPE_STR1..16` 与 `ST_DYNIP` 域名回退）
+pub fn parse_server_met_bytes(raw: &[u8]) -> CoreResult<Vec<String>> {
+    let data = maybe_gunzip_bytes(raw)?;
+    if data.len() < 5 {
+        return Err(CoreError::Ed2k("server.met 数据过短，无法解析".into()));
+    }
+    if looks_like_html(&data) {
+        return Err(CoreError::Ed2k(
+            "server.met 源返回了 HTML 网页而非二进制列表，请检查直链地址".into(),
+        ));
+    }
+
+    let mut cur = ByteCursor::new(&data);
+    let header = cur.read_u8().unwrap_or(0);
+    if !matches!(header, 0x0E | 0xE0 | 0x0F) {
+        return Err(CoreError::Ed2k(format!(
+            "未知的 server.met 文件头标识: 0x{header:02X}"
+        )));
+    }
+
+    let count = cur.read_u32_le().unwrap_or(0) as usize;
+    let mut servers = Vec::new();
+    let mut seen = HashSet::new();
+
+    for _ in 0..count {
+        let (Some(ip_bytes), Some(port), Some(tag_count)) =
+            (cur.read_bytes(4), cur.read_u16_le(), cur.read_u32_le())
+        else {
+            break;
+        };
+
+        let mut dyn_ip: Option<String> = None;
+        let mut tag_ok = true;
+        for _ in 0..tag_count {
+            let Some(raw_type) = cur.read_u8() else {
+                tag_ok = false;
+                break;
+            };
+            let (tag_type, name_id) = if (raw_type & 0x80) != 0 {
+                let Some(nid) = cur.read_u8() else {
+                    tag_ok = false;
+                    break;
+                };
+                (raw_type & 0x7F, Some(nid))
+            } else {
+                let Some(nlen) = cur.read_u16_le() else {
+                    tag_ok = false;
+                    break;
+                };
+                let Some(nbytes) = cur.read_bytes(nlen as usize) else {
+                    tag_ok = false;
+                    break;
+                };
+                let nid = (nbytes.len() == 1).then(|| nbytes[0]);
+                (raw_type, nid)
+            };
+
+            match tag_type {
+                0x01 => {
+                    if cur.read_bytes(16).is_none() {
+                        tag_ok = false;
+                        break;
+                    }
+                }
+                0x02 => {
+                    let Some(slen) = cur.read_u16_le() else {
+                        tag_ok = false;
+                        break;
+                    };
+                    let Some(sbytes) = cur.read_bytes(slen as usize) else {
+                        tag_ok = false;
+                        break;
+                    };
+                    if name_id == Some(0x85) {
+                        let host = decode_ed2k_tag_string(sbytes);
+                        if !host.is_empty() && !host.contains(char::is_whitespace) {
+                            dyn_ip = Some(host);
+                        }
+                    }
+                }
+                0x03 | 0x04 => {
+                    if cur.read_bytes(4).is_none() {
+                        tag_ok = false;
+                        break;
+                    }
+                }
+                0x05 | 0x09 => {
+                    if cur.read_bytes(1).is_none() {
+                        tag_ok = false;
+                        break;
+                    }
+                }
+                0x06 => {
+                    let Some(blen) = cur.read_u16_le() else {
+                        tag_ok = false;
+                        break;
+                    };
+                    let skip = (blen as usize).div_ceil(8);
+                    if cur.read_bytes(skip).is_none() {
+                        tag_ok = false;
+                        break;
+                    }
+                }
+                0x07 => {
+                    let Some(blen) = cur.read_u32_le() else {
+                        tag_ok = false;
+                        break;
+                    };
+                    if cur.read_bytes(blen as usize).is_none() {
+                        tag_ok = false;
+                        break;
+                    }
+                }
+                0x08 => {
+                    if cur.read_bytes(2).is_none() {
+                        tag_ok = false;
+                        break;
+                    }
+                }
+                0x0B => {
+                    if cur.read_bytes(8).is_none() {
+                        tag_ok = false;
+                        break;
+                    }
+                }
+                0x11..=0x20 => {
+                    let slen = (tag_type - 0x10) as usize;
+                    let Some(sbytes) = cur.read_bytes(slen) else {
+                        tag_ok = false;
+                        break;
+                    };
+                    if name_id == Some(0x85) {
+                        let host = decode_ed2k_tag_string(sbytes);
+                        if !host.is_empty() && !host.contains(char::is_whitespace) {
+                            dyn_ip = Some(host);
+                        }
+                    }
+                }
+                _ => {
+                    tag_ok = false;
+                    break;
+                }
+            }
+        }
+
+        if port > 0 {
+            let ip = Ipv4Addr::new(ip_bytes[0], ip_bytes[1], ip_bytes[2], ip_bytes[3]);
+            let candidate = if ip.is_unspecified() {
+                dyn_ip.map(|h| format!("{h}:{port}"))
+            } else {
+                Some(format!("{ip}:{port}"))
+            };
+            if let Some(ep) = candidate {
+                if validate_ed2k_server_entry(&ep).is_ok() && seen.insert(ep.clone()) {
+                    servers.push(ep);
+                    if servers.len() >= MAX_ED2K_MET_SERVERS {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !tag_ok {
+            break;
+        }
+    }
+
+    if servers.is_empty() {
+        return Err(CoreError::Ed2k(
+            "未从 server.met 中解析到任何有效的 eD2k 服务器".into(),
+        ));
+    }
+
+    Ok(servers)
+}
+
+/// 解析二进制 eMule Kad `nodes.dat` 节点列表（兼容 v0 / v1 / v2 / v3 Bootstrap 与 gzip）
+pub fn parse_nodes_dat_bytes(raw: &[u8]) -> CoreResult<Vec<Ed2kKadNode>> {
+    let data = maybe_gunzip_bytes(raw)?;
+    if data.len() < 4 {
+        return Err(CoreError::Ed2k("nodes.dat 数据过短，无法解析".into()));
+    }
+    if looks_like_html(&data) {
+        return Err(CoreError::Ed2k(
+            "nodes.dat 源返回了 HTML 网页而非二进制节点文件，请检查直链地址".into(),
+        ));
+    }
+
+    let mut cur = ByteCursor::new(&data);
+    let first = cur.read_u32_le().unwrap_or(0);
+
+    let (count, entry_size): (usize, usize) = if first != 0 {
+        // Version 0: [count: u32][entries * 25]
+        (first as usize, 25)
+    } else {
+        let Some(version) = cur.read_u32_le() else {
+            return Err(CoreError::Ed2k("nodes.dat 缺少版本字段".into()));
+        };
+        match version {
+            1 => {
+                let Some(cnt) = cur.read_u32_le() else {
+                    return Err(CoreError::Ed2k("nodes.dat v1 缺少节点数量字段".into()));
+                };
+                (cnt as usize, 25)
+            }
+            2 => {
+                let Some(cnt) = cur.read_u32_le() else {
+                    return Err(CoreError::Ed2k("nodes.dat v2 缺少节点数量字段".into()));
+                };
+                (cnt as usize, 34)
+            }
+            3 => {
+                let _edition = cur.read_u32_le().ok_or_else(|| {
+                    CoreError::Ed2k("nodes.dat v3 缺少 edition 字段".into())
+                })?;
+                let cnt = cur.read_u32_le().ok_or_else(|| {
+                    CoreError::Ed2k("nodes.dat v3 缺少节点数量字段".into())
+                })? as usize;
+                let esize = if cnt > 0 && cur.remaining() == cnt.saturating_mul(25) {
+                    25
+                } else {
+                    34
+                };
+                (cnt, esize)
+            }
+            other => {
+                return Err(CoreError::Ed2k(format!(
+                    "不支持的 nodes.dat 版本: {other}"
+                )));
+            }
+        }
+    };
+
+    let mut nodes = Vec::new();
+    let mut seen = HashSet::new();
+
+    for _ in 0..count {
+        let Some(entry) = cur.read_bytes(entry_size) else {
+            break;
+        };
+        let id_bytes = &entry[0..16];
+        let ip_le = u32::from_le_bytes([entry[16], entry[17], entry[18], entry[19]]);
+        let ip = Ipv4Addr::from(ip_le);
+        let udp_port = u16::from_le_bytes([entry[20], entry[21]]);
+        let tcp_port = u16::from_le_bytes([entry[22], entry[23]]);
+        let node_ver = entry[24];
+
+        if ip.is_unspecified() || udp_port == 0 {
+            continue;
+        }
+        let ip_str = ip.to_string();
+        if !seen.insert((ip_str.clone(), udp_port)) {
+            continue;
+        }
+        nodes.push(Ed2kKadNode {
+            id_hex: hex::encode_upper(id_bytes),
+            ip: ip_str,
+            udp_port,
+            tcp_port,
+            version: node_ver,
+        });
+        if nodes.len() >= MAX_ED2K_KAD_NODES {
+            break;
+        }
+    }
+
+    if nodes.is_empty() {
+        return Err(CoreError::Ed2k(
+            "未从 nodes.dat 中解析到任何有效的 Kad 节点".into(),
+        ));
+    }
+
+    Ok(nodes)
+}
+
+async fn fetch_binary_with_cap(
+    client: &reqwest::Client,
+    url: &str,
+    label: &str,
+) -> CoreResult<Vec<u8>> {
+    let resp = client
+        .get(url)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| CoreError::Ed2k(format!("拉取 {label} ({url}) 失败: {e}")))?;
+
+    if !resp.status().is_success() {
+        return Err(CoreError::Ed2k(format!(
+            "{label} ({url}) 返回 HTTP {}",
+            resp.status()
+        )));
+    }
+
+    let mut out = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res
+            .map_err(|e| CoreError::Ed2k(format!("读取 {label} ({url}) 响应失败: {e}")))?;
+        if out.len().saturating_add(chunk.len()) > MAX_REMOTE_ED2K_FETCH_BYTES {
+            return Err(CoreError::Ed2k(format!(
+                "{label} ({url}) 响应超过 8 MB 上限"
+            )));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// 并发拉取并解析配置的 `server.met` 源与 `nodes.dat` 源（自动遵循全局 HTTP 代理）
+pub async fn sync_ed2k_remote_sources(
+    client: &reqwest::Client,
+    server_met_urls: &[String],
+    nodes_dat_urls: &[String],
+) -> Ed2kSyncReport {
+    let mut report = Ed2kSyncReport::default();
+    let mut seen_servers = HashSet::new();
+    let mut seen_nodes = HashSet::new();
+
+    for raw_url in server_met_urls {
+        let url = raw_url.trim();
+        if url.is_empty() {
+            continue;
+        }
+        match fetch_binary_with_cap(client, url, "server.met").await {
+            Ok(bytes) => match parse_server_met_bytes(&bytes) {
+                Ok(list) => {
+                    for srv in list {
+                        if seen_servers.insert(srv.clone()) {
+                            report.met_servers.push(srv);
+                            if report.met_servers.len() >= MAX_ED2K_MET_SERVERS {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(e) => report.errors.push(format!("server.met [{url}]: {e}")),
+            },
+            Err(e) => report.errors.push(e.to_string()),
+        }
+    }
+
+    for raw_url in nodes_dat_urls {
+        let url = raw_url.trim();
+        if url.is_empty() {
+            continue;
+        }
+        match fetch_binary_with_cap(client, url, "nodes.dat").await {
+            Ok(bytes) => match parse_nodes_dat_bytes(&bytes) {
+                Ok(list) => {
+                    for node in list {
+                        if seen_nodes.insert((node.ip.clone(), node.udp_port)) {
+                            report.kad_nodes.push(node);
+                            if report.kad_nodes.len() >= MAX_ED2K_KAD_NODES {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(e) => report.errors.push(format!("nodes.dat [{url}]: {e}")),
+            },
+            Err(e) => report.errors.push(e.to_string()),
+        }
+    }
+
+    report
+}
+
+/// 将 16 字节 MD4 文件哈希转换为 eMule Kad `CUInt128` 线上小端字序
+pub fn md4_hash_to_kad_target_bytes(md4: &[u8; 16]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for w in 0..4 {
+        let base = w * 4;
+        out[base] = md4[base + 3];
+        out[base + 1] = md4[base + 2];
+        out[base + 2] = md4[base + 1];
+        out[base + 3] = md4[base];
+    }
+    out
+}
+
+fn xor_distance(a: &[u8; 16], b: &[u8; 16]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        out[i] = a[i] ^ b[i];
+    }
+    out
+}
+
+fn decode_kad_udp_packet(raw: &[u8]) -> Option<(u8, &[u8])> {
+    if raw.len() < 2 {
+        return None;
+    }
+    let proto = raw[0];
+    let opcode = raw[1];
+    if proto == OP_KADEMLIAHEADER {
+        return Some((opcode, &raw[2..]));
+    }
+    None
+}
+
+fn decode_kad_udp_packet_owned(raw: &[u8]) -> Option<(u8, Vec<u8>)> {
+    if raw.len() < 2 {
+        return None;
+    }
+    let proto = raw[0];
+    let opcode = raw[1];
+    match proto {
+        OP_KADEMLIAHEADER => Some((opcode, raw[2..].to_vec())),
+        OP_KADEMLIAPACKEDPROT => {
+            let mut decoder = ZlibDecoder::new(&raw[2..]).take(256 * 1024);
+            let mut out = Vec::new();
+            decoder.read_to_end(&mut out).ok()?;
+            Some((opcode, out))
+        }
+        _ => None,
+    }
+}
+
+fn parse_kad_search_res(payload: &[u8], target_bytes: &[u8; 16]) -> Vec<String> {
+    // 标准 eMule KADEMLIA2_SEARCH_RES: [senderID:16][targetID:16][count:u16]
+    // 兼容精简版: [targetID:16][count:u16]
+    let header_end = if payload.len() >= 34 && payload[16..32] == *target_bytes {
+        32
+    } else if payload.len() >= 18 && payload[0..16] == *target_bytes {
+        16
+    } else {
+        return Vec::new();
+    };
+
+    let mut cur = ByteCursor::new(&payload[header_end..]);
+    let count = cur.read_u16_le().unwrap_or(0) as usize;
+    let mut found = Vec::new();
+
+    for _ in 0..count {
+        if cur.read_bytes(16).is_none() {
+            break;
+        }
+        let Some(tag_count) = cur.read_u8() else {
+            break;
+        };
+
+        let mut source_type: Option<u64> = None;
+        let mut source_ip: Option<Ipv4Addr> = None;
+        let mut source_port: Option<u16> = None;
+        let mut ok = true;
+
+        for _ in 0..tag_count {
+            let Some(raw_type) = cur.read_u8() else {
+                ok = false;
+                break;
+            };
+            let (tag_type, name_id, name_str) = if (raw_type & 0x80) != 0 {
+                let Some(nid) = cur.read_u8() else {
+                    ok = false;
+                    break;
+                };
+                (raw_type & 0x7F, Some(nid), None)
+            } else {
+                let Some(nlen) = cur.read_u16_le() else {
+                    ok = false;
+                    break;
+                };
+                let Some(nbytes) = cur.read_bytes(nlen as usize) else {
+                    ok = false;
+                    break;
+                };
+                let nid = (nbytes.len() == 1).then(|| nbytes[0]);
+                let nstr = String::from_utf8_lossy(nbytes).to_ascii_lowercase();
+                (raw_type, nid, Some(nstr))
+            };
+
+            let mut int_val: Option<u64> = None;
+            match tag_type {
+                0x01 => {
+                    if cur.read_bytes(16).is_none() {
+                        ok = false;
+                        break;
+                    }
+                }
+                0x02 => {
+                    let Some(slen) = cur.read_u16_le() else {
+                        ok = false;
+                        break;
+                    };
+                    if cur.read_bytes(slen as usize).is_none() {
+                        ok = false;
+                        break;
+                    }
+                }
+                0x03 => {
+                    let Some(v) = cur.read_u32_le() else {
+                        ok = false;
+                        break;
+                    };
+                    int_val = Some(v as u64);
+                }
+                0x04 => {
+                    if cur.read_bytes(4).is_none() {
+                        ok = false;
+                        break;
+                    }
+                }
+                0x05 | 0x09 => {
+                    let Some(v) = cur.read_u8() else {
+                        ok = false;
+                        break;
+                    };
+                    int_val = Some(v as u64);
+                }
+                0x06 => {
+                    let Some(blen) = cur.read_u16_le() else {
+                        ok = false;
+                        break;
+                    };
+                    if cur.read_bytes((blen as usize).div_ceil(8)).is_none() {
+                        ok = false;
+                        break;
+                    }
+                }
+                0x07 => {
+                    let Some(blen) = cur.read_u32_le() else {
+                        ok = false;
+                        break;
+                    };
+                    if cur.read_bytes(blen as usize).is_none() {
+                        ok = false;
+                        break;
+                    }
+                }
+                0x08 => {
+                    let Some(v) = cur.read_u16_le() else {
+                        ok = false;
+                        break;
+                    };
+                    int_val = Some(v as u64);
+                }
+                0x0B => {
+                    let Some(b) = cur.read_bytes(8) else {
+                        ok = false;
+                        break;
+                    };
+                    int_val = Some(u64::from_le_bytes(b.try_into().unwrap()));
+                }
+                0x11..=0x20 => {
+                    let slen = (tag_type - 0x10) as usize;
+                    if cur.read_bytes(slen).is_none() {
+                        ok = false;
+                        break;
+                    }
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+
+            if let Some(v) = int_val {
+                if name_id == Some(0xFF) || name_str.as_deref() == Some("type") {
+                    source_type = Some(v);
+                } else if name_id == Some(0xFE) || name_str.as_deref() == Some("ip") {
+                    source_ip = Some(Ipv4Addr::from(v as u32));
+                } else if name_id == Some(0xFD) || name_str.as_deref() == Some("port") {
+                    source_port = Some(v as u16);
+                }
+            }
+        }
+
+        let allowed_type = source_type.is_none_or(|t| matches!(t, 1 | 4));
+        if allowed_type {
+            if let (Some(ip), Some(port)) = (source_ip, source_port) {
+                if !ip.is_unspecified() && port > 0 {
+                    let ep = format!("{ip}:{port}");
+                    if !found.contains(&ep) {
+                        found.push(ep);
+                    }
+                }
+            }
+        }
+
+        if !ok {
+            break;
+        }
+    }
+
+    found
+}
+
+fn parse_kad_res_contacts(payload: &[u8]) -> Vec<Ed2kKadNode> {
+    // KADEMLIA2_RES: [targetID:16][count:u8][contacts * 25]
+    if payload.len() < 17 {
+        return Vec::new();
+    }
+    let count = payload[16] as usize;
+    let mut cur = ByteCursor::new(&payload[17..]);
+    let mut out = Vec::new();
+    for _ in 0..count {
+        let Some(entry) = cur.read_bytes(25) else {
+            break;
+        };
+        let id_bytes = &entry[0..16];
+        let ip = Ipv4Addr::from(u32::from_le_bytes([entry[16], entry[17], entry[18], entry[19]]));
+        let udp_port = u16::from_le_bytes([entry[20], entry[21]]);
+        let tcp_port = u16::from_le_bytes([entry[22], entry[23]]);
+        let version = entry[24];
+        if !ip.is_unspecified() && udp_port > 0 {
+            out.push(Ed2kKadNode {
+                id_hex: hex::encode_upper(id_bytes),
+                ip: ip.to_string(),
+                udp_port,
+                tcp_port,
+                version,
+            });
+        }
+    }
+    out
+}
+
+async fn query_kad_nodes_for_sources(
+    mut kad_nodes: Vec<Ed2kKadNode>,
+    file_hash: [u8; 16],
+    file_size: u64,
+    cancel_token: CancelToken,
+) -> Vec<String> {
+    if kad_nodes.is_empty() {
+        return Vec::new();
+    }
+
+    let target = md4_hash_to_kad_target_bytes(&file_hash);
+    kad_nodes.sort_by_key(|n| {
+        let mut id = [0u8; 16];
+        if let Ok(b) = hex::decode(&n.id_hex) {
+            if b.len() == 16 {
+                id.copy_from_slice(&b);
+            }
+        }
+        xor_distance(&id, &target)
+    });
+
+    let all_loopback = kad_nodes
+        .iter()
+        .all(|n| n.ip.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()));
+    let bind_addr = if all_loopback {
+        "127.0.0.1:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let Ok(sock) = UdpSocket::bind(bind_addr).await else {
+        return Vec::new();
+    };
+
+    let mut queried = HashSet::new();
+    let mut initial_batch = Vec::new();
+    for node in kad_nodes.into_iter().take(32) {
+        if let Ok(sa) = format!("{}:{}", node.ip, node.udp_port).parse::<SocketAddr>() {
+            if queried.insert(sa) {
+                initial_batch.push((sa, node));
+            }
+        }
+    }
+
+    async fn send_kad_queries(
+        sock: &UdpSocket,
+        sa: SocketAddr,
+        node_id_hex: &str,
+        target: &[u8; 16],
+        file_size: u64,
+    ) {
+        let mut req_nodes = Vec::with_capacity(35);
+        req_nodes.push(OP_KADEMLIAHEADER);
+        req_nodes.push(KADEMLIA2_REQ);
+        req_nodes.push(0x04); // KADEMLIA_FIND_NODE
+        req_nodes.extend_from_slice(target);
+        let mut recv_id = [0u8; 16];
+        if let Ok(b) = hex::decode(node_id_hex) {
+            if b.len() == 16 {
+                recv_id.copy_from_slice(&b);
+            }
+        }
+        req_nodes.extend_from_slice(&recv_id);
+
+        let mut search_src = Vec::with_capacity(28);
+        search_src.push(OP_KADEMLIAHEADER);
+        search_src.push(KADEMLIA2_SEARCH_SOURCE_REQ);
+        search_src.extend_from_slice(target);
+        search_src.extend_from_slice(&0u16.to_le_bytes()); // startPos
+        search_src.extend_from_slice(&file_size.to_le_bytes());
+
+        let _ = sock.send_to(&req_nodes, sa).await;
+        let _ = sock.send_to(&search_src, sa).await;
+    }
+
+    let mut outstanding = 0usize;
+    for (sa, node) in &initial_batch {
+        send_kad_queries(&sock, *sa, &node.id_hex, &target, file_size).await;
+        outstanding += 1;
+    }
+
+    let mut discovered_peers = Vec::new();
+    let mut extra_sent = 0usize;
+    let mut buf = vec![0u8; 65536];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    let _ = decode_kad_udp_packet;
+
+    loop {
+        if cancel_token.is_cancelled() {
+            break;
+        }
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() || (outstanding == 0 && !discovered_peers.is_empty()) {
+            break;
+        }
+
+        let recv_res = tokio::select! {
+            _ = cancel_token.cancelled() => break,
+            r = tokio::time::timeout(rem, sock.recv_from(&mut buf)) => r,
+        };
+        let Ok(Ok((n, _from))) = recv_res else {
+            break;
+        };
+        let Some((opcode, payload)) = decode_kad_udp_packet_owned(&buf[..n]) else {
+            continue;
+        };
+
+        match opcode {
+            KADEMLIA2_SEARCH_RES => {
+                let peers = parse_kad_search_res(&payload, &target);
+                if !peers.is_empty() {
+                    outstanding = outstanding.saturating_sub(1);
+                    for p in peers {
+                        if !discovered_peers.contains(&p) {
+                            discovered_peers.push(p);
+                        }
+                    }
+                }
+            }
+            KADEMLIA2_RES => {
+                if extra_sent < 16 {
+                    for contact in parse_kad_res_contacts(&payload) {
+                        if extra_sent >= 16 {
+                            break;
+                        }
+                        if let Ok(sa) =
+                            format!("{}:{}", contact.ip, contact.udp_port).parse::<SocketAddr>()
+                        {
+                            if queried.insert(sa) {
+                                send_kad_queries(&sock, sa, &contact.id_hex, &target, file_size)
+                                    .await;
+                                extra_sent += 1;
+                                outstanding += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    discovered_peers
 }
 
 // ---------------------------------------------------------------------------
@@ -1433,11 +2295,83 @@ pub async fn execute_ed2k_download(
     disk: RandomAccessFile,
     limiter: HierarchicalLimiter,
     socks_proxy: Option<String>,
+    ed2k_cfg: Option<Ed2kRuntimeConfig>,
     connected_peers: Arc<AtomicU32>,
     event_tx: UnboundedSender<EngineEvent>,
     cancel_token: CancelToken,
 ) -> CoreResult<()> {
-    let sources = collect_ed2k_sources(&link, &task.mirror_urls);
+    let task_sources = collect_ed2k_sources(&link, &task.mirror_urls, Some(&Ed2kRuntimeConfig::default()), false);
+    let task_has_any = !task_sources.servers.is_empty()
+        || !task_sources.peers.is_empty()
+        || !task_sources.web_seeds.is_empty();
+    let task_only_loopback = task_has_any
+        && task_sources.servers.iter().all(|s| is_loopback_endpoint(s))
+        && task_sources.peers.iter().all(|p| is_loopback_endpoint(p))
+        && task_sources.web_seeds.iter().all(|w| is_loopback_url(w));
+
+    let mut effective_cfg = ed2k_cfg;
+    if let Some(ref mut cfg) = effective_cfg {
+        let need_met = cfg.servers.is_empty() && !cfg.server_met_urls.is_empty();
+        let need_kad = cfg.kad_nodes.is_empty() && !cfg.nodes_dat_urls.is_empty();
+        if need_met || need_kad {
+            let met_urls: Vec<String> = if need_met {
+                cfg.server_met_urls
+                    .iter()
+                    .filter(|u| !task_only_loopback || is_loopback_url(u))
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let nodes_urls: Vec<String> = if need_kad {
+                cfg.nodes_dat_urls
+                    .iter()
+                    .filter(|u| !task_only_loopback || is_loopback_url(u))
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if !met_urls.is_empty() || !nodes_urls.is_empty() {
+                emit_worker_log(
+                    &event_tx,
+                    task.id,
+                    0,
+                    LogLevel::Info,
+                    format!(
+                        "正在按需同步 eD2k 源（server.met: {} 个，nodes.dat: {} 个）...",
+                        met_urls.len(),
+                        nodes_urls.len()
+                    ),
+                );
+                let report = sync_ed2k_remote_sources(&client, &met_urls, &nodes_urls).await;
+                if need_met && !report.met_servers.is_empty() {
+                    cfg.servers = report.met_servers;
+                }
+                if need_kad && !report.kad_nodes.is_empty() {
+                    cfg.kad_nodes = report.kad_nodes;
+                }
+                for err in report.errors {
+                    emit_worker_log(&event_tx, task.id, 0, LogLevel::Warn, err);
+                }
+            }
+        }
+    }
+
+    let sources = collect_ed2k_sources(&link, &task.mirror_urls, effective_cfg.as_ref(), task_only_loopback);
+    let kad_nodes: Vec<Ed2kKadNode> = effective_cfg
+        .as_ref()
+        .map(|cfg| {
+            cfg.kad_nodes
+                .iter()
+                .filter(|n| {
+                    !task_only_loopback
+                        || n.ip.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
     let user_hash = generate_emule_user_hash();
 
     emit_worker_log(
@@ -1446,16 +2380,23 @@ pub async fn execute_ed2k_download(
         0,
         LogLevel::Info,
         format!(
-            "启动 eD2k 引擎 | MD4: {} | 服务器: {} 个 | 直连节点: {} 个 | WebSeed: {} 个",
+            "启动 eD2k 引擎 | MD4: {} | 服务器: {} 个 | Kad 节点: {} 个 | 直连节点: {} 个 | WebSeed: {} 个",
             link.file_hash_hex,
             sources.servers.len(),
+            kad_nodes.len(),
             sources.peers.len(),
             sources.web_seeds.len()
         ),
     );
 
-    if sources.servers.is_empty() && sources.peers.is_empty() && sources.web_seeds.is_empty() {
-        return Err(CoreError::Ed2k("未找到任何可用的 eD2k 服务器、节点或 WebSeed 镜像源".into()));
+    if sources.servers.is_empty()
+        && kad_nodes.is_empty()
+        && sources.peers.is_empty()
+        && sources.web_seeds.is_empty()
+    {
+        return Err(CoreError::Ed2k(
+            "未找到任何可用的 eD2k 服务器、Kad 节点、直连节点或 WebSeed 镜像源".into(),
+        ));
     }
 
     let peer_queue: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
@@ -1531,6 +2472,44 @@ pub async fn execute_ed2k_download(
                         format!("查询 eD2k 服务器 [{srv}] 失败: {e}"),
                     );
                 }
+            }
+        }));
+    }
+
+    // 1.5 并发通过 Kademlia2 UDP 节点查源
+    if !kad_nodes.is_empty() {
+        let pq = Arc::clone(&peer_queue);
+        let sp = Arc::clone(&seen_peers);
+        let nt = Arc::clone(&notify);
+        let tx = event_tx.clone();
+        let ct = cancel_token.clone();
+        let tid = task.id;
+        let fhash = link.file_hash;
+        let fsize = link.file_size;
+        let kad_cnt = kad_nodes.len();
+
+        server_handles.push(tokio::spawn(async move {
+            let peers = query_kad_nodes_for_sources(kad_nodes, fhash, fsize, ct).await;
+            let mut added = 0usize;
+            if !peers.is_empty() {
+                let mut q = pq.lock().unwrap();
+                let mut seen = sp.lock().unwrap();
+                for p in peers {
+                    if seen.insert(p.clone()) {
+                        q.push_back(p);
+                        added += 1;
+                    }
+                }
+            }
+            if added > 0 {
+                emit_worker_log(
+                    &tx,
+                    tid,
+                    0,
+                    LogLevel::Info,
+                    format!("Kad 网络（{kad_cnt} 个引导节点）返回 {added} 个新 Peer 节点"),
+                );
+                nt.notify_waiters();
             }
         }));
     }
@@ -1787,5 +2766,96 @@ mod tests {
         concat.extend_from_slice(&parts[0]);
         concat.extend_from_slice(&parts[1]);
         assert_eq!(root, md4_digest(&concat));
+    }
+
+    #[test]
+    fn test_parse_server_met_compact_tags_dynip_and_gzip() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+
+        let mut met = Vec::new();
+        met.push(0x0E); // header
+        met.extend_from_slice(&2u32.to_le_bytes()); // 2 servers
+
+        // Server 1: IP 45.82.80.155:5687 + compact ST_NAME (TAGTYPE_STR4 = 0x14) + UINT32 users
+        met.extend_from_slice(&[45, 82, 80, 155]);
+        met.extend_from_slice(&5687u16.to_le_bytes());
+        met.extend_from_slice(&2u32.to_le_bytes());
+        met.push(0x80 | 0x14); // compact name + TAGTYPE_STR4
+        met.push(0x01); // ST_NAME
+        met.extend_from_slice(b"Test");
+        met.push(0x80 | 0x03); // compact name + TAGTYPE_UINT32
+        met.push(0x0B); // ST_USERS
+        met.extend_from_slice(&1000u32.to_le_bytes());
+
+        // Server 2: 0.0.0.0:4661 + ST_DYNIP (0x85) hostname fallback
+        met.extend_from_slice(&[0, 0, 0, 0]);
+        met.extend_from_slice(&4661u16.to_le_bytes());
+        met.extend_from_slice(&1u32.to_le_bytes());
+        met.push(0x80 | 0x02); // compact name + TAGTYPE_STRING
+        met.push(0x85); // ST_DYNIP
+        let host = b"dyn.ed2k.example.com";
+        met.extend_from_slice(&(host.len() as u16).to_le_bytes());
+        met.extend_from_slice(host);
+
+        let parsed = parse_server_met_bytes(&met).expect("parse raw server.met");
+        assert_eq!(parsed, vec!["45.82.80.155:5687", "dyn.ed2k.example.com:4661"]);
+
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&met).expect("gzip met");
+        let gz_bytes = gz.finish().expect("finish gzip");
+        assert_eq!(parse_server_met_bytes(&gz_bytes).expect("parse gzipped server.met"), parsed);
+    }
+
+    #[test]
+    fn test_parse_nodes_dat_v0_v1_v2_v3() {
+        let push_entry = |buf: &mut Vec<u8>, id_fill: u8, ip: Ipv4Addr, udp: u16, tcp: u16, ver: u8, v2: bool| {
+            buf.extend(std::iter::repeat_n(id_fill, 16));
+            buf.extend_from_slice(&u32::from(ip).to_le_bytes());
+            buf.extend_from_slice(&udp.to_le_bytes());
+            buf.extend_from_slice(&tcp.to_le_bytes());
+            buf.push(ver);
+            if v2 {
+                buf.extend_from_slice(&[0u8; 8]); // kad udp key
+                buf.push(1); // verified
+            }
+        };
+
+        // v0
+        let mut v0 = Vec::new();
+        v0.extend_from_slice(&1u32.to_le_bytes());
+        push_entry(&mut v0, 0xAA, Ipv4Addr::new(1, 2, 3, 4), 4672, 4662, 1, false);
+        let p0 = parse_nodes_dat_bytes(&v0).expect("parse v0");
+        assert_eq!(p0.len(), 1);
+        assert_eq!(p0[0].ip, "1.2.3.4");
+        assert_eq!(p0[0].udp_port, 4672);
+
+        // v1
+        let mut v1 = Vec::new();
+        v1.extend_from_slice(&0u32.to_le_bytes());
+        v1.extend_from_slice(&1u32.to_le_bytes());
+        v1.extend_from_slice(&1u32.to_le_bytes());
+        push_entry(&mut v1, 0xBB, Ipv4Addr::new(5, 6, 7, 8), 5672, 5662, 2, false);
+        assert_eq!(parse_nodes_dat_bytes(&v1).expect("parse v1")[0].ip, "5.6.7.8");
+
+        // v2
+        let mut v2 = Vec::new();
+        v2.extend_from_slice(&0u32.to_le_bytes());
+        v2.extend_from_slice(&2u32.to_le_bytes());
+        v2.extend_from_slice(&1u32.to_le_bytes());
+        push_entry(&mut v2, 0xCC, Ipv4Addr::new(9, 10, 11, 12), 6672, 6662, 8, true);
+        let p2 = parse_nodes_dat_bytes(&v2).expect("parse v2");
+        assert_eq!(p2[0].ip, "9.10.11.12");
+        assert_eq!(p2[0].version, 8);
+
+        // v3 bootstrap (25-byte entries)
+        let mut v3 = Vec::new();
+        v3.extend_from_slice(&0u32.to_le_bytes());
+        v3.extend_from_slice(&3u32.to_le_bytes());
+        v3.extend_from_slice(&1u32.to_le_bytes()); // edition
+        v3.extend_from_slice(&1u32.to_le_bytes()); // count
+        push_entry(&mut v3, 0xDD, Ipv4Addr::new(127, 0, 0, 1), 7672, 7662, 8, false);
+        assert_eq!(parse_nodes_dat_bytes(&v3).expect("parse v3")[0].ip, "127.0.0.1");
     }
 }

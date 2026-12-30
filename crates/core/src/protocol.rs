@@ -34,6 +34,8 @@ pub enum UiCommand {
         ytdlp_path: Option<PathBuf>,
         ffmpeg_path: Option<PathBuf>,
     },
+    UpdateBtTrackers(Vec<String>),
+    UpdateEd2kConfig(Ed2kRuntimeConfig),
     MoveCategory {
         id: TaskId,
         category_id: CategoryId,

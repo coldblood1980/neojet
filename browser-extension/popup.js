@@ -1,7 +1,8 @@
 const DEFAULT_SETTINGS = {
   enabled: true,
   autoStart: false,
-  minSizeMb: 0
+  minSizeMb: 0,
+  blacklist: []
 };
 
 const statusText = document.getElementById("statusText");
@@ -21,7 +22,9 @@ function renderTakeoverSummary(bs) {
   const modeText = bs.autoStart ? "静默下载" : "弹窗确认";
   const minMb = Math.max(0, Number(bs.minSizeMb || 0));
   const sizeText = minMb > 0 ? `≥${minMb} MB` : "不限体积";
-  takeoverSummary.textContent = `自动接管: 已开启 · ${modeText} · ${sizeText}`;
+  const blCount = Array.isArray(bs.blacklist) ? bs.blacklist.length : 0;
+  const blText = blCount > 0 ? ` · 黑名单 ${blCount} 项` : "";
+  takeoverSummary.textContent = `自动接管: 已开启 · ${modeText} · ${sizeText}${blText}`;
 }
 
 document.addEventListener("DOMContentLoaded", async () => {
@@ -120,7 +123,7 @@ async function refreshStatus() {
       statusText.textContent =
         data.active_tasks > 0
           ? `● 已连接 | 下载中 ${data.active_tasks} 项 (↓ ${speedStr}/s)`
-          : `● 客户端在线 v${data.version || "0.2.0"}`;
+          : `● 客户端在线 v${data.version || "0.3.0"}`;
     } else if (data && data.nativeReady) {
       statusText.className = "status online";
       focusBtn.textContent = "启动客户端";

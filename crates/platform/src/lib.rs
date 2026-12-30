@@ -1,5 +1,8 @@
+pub mod file_assoc;
 pub mod tray_clipboard;
 pub mod win_dropzone;
+
+pub use file_assoc::sync_torrent_file_association;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

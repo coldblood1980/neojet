@@ -17,6 +17,31 @@ use neojet_platform::{PlatformEvent, start_platform_services};
 use gpui_kit::*;
 use std::path::PathBuf;
 
+fn normalize_cli_target(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"');
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with(".torrent")
+        && !lower.starts_with("http://")
+        && !lower.starts_with("https://")
+        && !lower.starts_with("file://")
+    {
+        let p = PathBuf::from(trimmed);
+        let abs = if p.is_absolute() {
+            p
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&p))
+                .unwrap_or(p)
+        };
+        let resolved = std::fs::canonicalize(&abs).unwrap_or(abs);
+        return resolved
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .to_string();
+    }
+    trimmed.to_string()
+}
+
 fn parse_startup_payload() -> Option<BrowserTaskPayload> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -34,9 +59,10 @@ fn parse_startup_payload() -> Option<BrowserTaskPayload> {
             i += 2;
             continue;
         }
-        if is_supported_task_target(&args[i]) {
+        let normalized = normalize_cli_target(&args[i]);
+        if is_supported_task_target(&normalized) {
             return Some(BrowserTaskPayload {
-                url: args[i].clone(),
+                url: normalized,
                 auto_start: false,
                 ..Default::default()
             });
@@ -83,6 +109,12 @@ fn main() {
             std::process::exit(1);
         }
     };
+
+    if boot.preferences.associate_torrent_files {
+        if let Err(e) = neojet_platform::sync_torrent_file_association(true) {
+            tracing::warn!("同步 .torrent 文件关联失败: {e}");
+        }
+    }
 
     let (dummy_tx, dummy_rx) = tokio::sync::mpsc::unbounded_channel();
     drop(dummy_tx);

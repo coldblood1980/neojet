@@ -88,6 +88,8 @@ pub struct YtDlpEnvStatus {
     pub ytdlp_path: Option<PathBuf>,
     pub ytdlp_version: Option<String>,
     pub ffmpeg_path: Option<PathBuf>,
+    #[serde(default)]
+    pub ffmpeg_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -638,6 +640,469 @@ fn default_true() -> bool {
     true
 }
 
+pub const MAX_EXTRA_BT_TRACKERS: usize = 256;
+
+/// 内置默认 eD2k 服务器地址（默认直接展示在全局设置文本框中，可自由增删或清空）
+pub const DEFAULT_ED2K_SERVERS: &[&str] = &[
+    "ed2k://|server|45.82.80.155|5687|/",
+    "ed2k://|server|91.208.162.87|4232|/",
+    "ed2k://|server|145.239.2.134|4661|/",
+    "ed2k://|server|176.123.5.89|4725|/",
+];
+
+/// 内置默认 eD2k `server.met` 服务器列表订阅源
+pub const DEFAULT_ED2K_SERVER_MET_URLS: &[&str] = &[
+    "http://upd.emule-security.org/server.met",
+    "https://peerates.net/servers.php",
+    "http://www.gruk.org/server.met",
+];
+
+/// 内置默认 eMule Kad `nodes.dat` 节点列表订阅源
+pub const DEFAULT_ED2K_NODES_DAT_URLS: &[&str] = &[
+    "http://upd.emule-security.org/nodes.dat",
+    "http://www.nodes-dat.com/dl.php?load=nodes&trace=45992205.4192",
+];
+
+pub const MAX_ED2K_MET_SERVERS: usize = 128;
+pub const MAX_ED2K_KAD_NODES: usize = 512;
+
+pub fn default_ed2k_servers_text() -> String {
+    DEFAULT_ED2K_SERVERS.join("\n")
+}
+
+pub fn default_ed2k_server_met_urls_text() -> String {
+    DEFAULT_ED2K_SERVER_MET_URLS.join("\n")
+}
+
+pub fn default_ed2k_nodes_dat_urls_text() -> String {
+    DEFAULT_ED2K_NODES_DAT_URLS.join("\n")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ed2kKadNode {
+    pub id_hex: String,
+    pub ip: String,
+    pub udp_port: u16,
+    pub tcp_port: u16,
+    pub version: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Ed2kRuntimeConfig {
+    pub servers: Vec<String>,
+    pub server_met_urls: Vec<String>,
+    pub nodes_dat_urls: Vec<String>,
+    pub kad_nodes: Vec<Ed2kKadNode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Ed2kSyncReport {
+    pub met_servers: Vec<String>,
+    pub kad_nodes: Vec<Ed2kKadNode>,
+    pub errors: Vec<String>,
+}
+
+/// 校验并归一化单条 eD2k 服务器地址（支持 `ed2k://|server|host|port|/`、`server://host:port` 与 `host:port` / `[ipv6]:port`）
+pub fn validate_ed2k_server_entry(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("服务器地址不能为空".into());
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    let (host, port_str) = if lower.starts_with("ed2k://") {
+        let body = trimmed[7..].strip_prefix('|').unwrap_or(&trimmed[7..]);
+        let parts: Vec<&str> = body.split('|').collect();
+        if parts.len() < 3 || !parts[0].eq_ignore_ascii_case("server") {
+            return Err("格式应为 ed2k://|server|主机|端口|/".into());
+        }
+        (parts[1].trim(), parts[2].trim())
+    } else {
+        let stripped = trimmed
+            .strip_prefix("server://")
+            .or_else(|| trimmed.strip_prefix("SERVER://"))
+            .unwrap_or(trimmed)
+            .trim_end_matches('/');
+        if let Some(rest) = stripped.strip_prefix('[') {
+            let Some((h, after)) = rest.split_once(']') else {
+                return Err("IPv6 地址缺少右方括号".into());
+            };
+            let Some(p) = after.strip_prefix(':') else {
+                return Err("缺少端口号，格式应为 [IPv6]:端口".into());
+            };
+            (h.trim(), p.trim())
+        } else {
+            let Some((h, p)) = stripped.rsplit_once(':') else {
+                return Err("缺少端口号，格式应为 主机:端口 或 ed2k://|server|主机|端口|/".into());
+            };
+            (h.trim(), p.trim())
+        }
+    };
+
+    if host.is_empty() || host.contains(char::is_whitespace) || host.contains('/') {
+        return Err("主机名或 IP 无效".into());
+    }
+    let port = port_str
+        .parse::<u16>()
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| "端口必须是 1 ~ 65535 之间的整数".to_string())?;
+
+    if host.contains(':') && !host.starts_with('[') {
+        Ok(format!("[{host}]:{port}"))
+    } else {
+        Ok(format!("{host}:{port}"))
+    }
+}
+
+/// 解析多行 eD2k 服务器地址文本框（严格校验每行并去重返回 `host:port`）
+pub fn parse_ed2k_servers_multiline(raw: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let endpoint = validate_ed2k_server_entry(trimmed)
+            .map_err(|err| format!("第 {} 行 eD2k 服务器地址无效：{err}", idx + 1))?;
+        if seen.insert(endpoint.clone()) {
+            out.push(endpoint);
+        }
+    }
+    Ok(out)
+}
+
+/// 清理多行文本框的空白行与首尾空格，保留注释行与用户原始格式（如 `ed2k://|server|...|/`）
+pub fn normalize_multiline_entries(raw: &str) -> String {
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 校验多行 HTTP/HTTPS URL 列表（用于 `server.met` 与 `nodes.dat` 源配置）
+pub fn parse_http_urls_multiline(raw: &str, label: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let parsed = url::Url::parse(trimmed)
+            .map_err(|_| format!("第 {} 行{label}地址无效：格式错误", idx + 1))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(format!(
+                "第 {} 行{label}地址无效：仅支持 http:// 或 https://",
+                idx + 1
+            ));
+        }
+        if parsed.host_str().is_none_or(|h| h.is_empty()) {
+            return Err(format!("第 {} 行{label}地址无效：缺少主机名", idx + 1));
+        }
+        let clean = trimmed.to_string();
+        if seen.insert(clean.clone()) {
+            out.push(clean);
+        }
+    }
+    Ok(out)
+}
+
+/// 解析多行浏览器监听黑名单规则（每行一条：支持域名、子域名通配符、`host:port`、IP 通配及 `host/path`）
+pub fn parse_browser_blacklist_multiline(raw: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.chars().any(char::is_whitespace) {
+            return Err(format!(
+                "第 {} 行浏览器黑名单规则无效：单行只能配置一条规则，请勿包含空格",
+                idx + 1
+            ));
+        }
+
+        let lower = trimmed.to_ascii_lowercase();
+        let without_scheme = if let Some((scheme, rest)) = lower.split_once("://") {
+            if !matches!(scheme, "http" | "https" | "ftp" | "ftps") {
+                return Err(format!(
+                    "第 {} 行浏览器黑名单规则无效：不支持的协议 '{scheme}://'",
+                    idx + 1
+                ));
+            }
+            rest
+        } else {
+            lower.as_str()
+        };
+
+        let before_query = without_scheme
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(without_scheme);
+        let (host_part, path_part) = match before_query.split_once('/') {
+            Some((h, p)) => (h.trim(), format!("/{p}")),
+            None => (before_query.trim(), String::new()),
+        };
+
+        if host_part.is_empty() {
+            return Err(format!(
+                "第 {} 行浏览器黑名单规则无效：缺少域名或主机名",
+                idx + 1
+            ));
+        }
+
+        let normalized = if path_part.is_empty() || path_part == "/" {
+            host_part.to_string()
+        } else {
+            format!("{host_part}{path_part}")
+        };
+
+        if seen.insert(normalized.clone()) {
+            out.push(normalized);
+        }
+    }
+
+    Ok(out)
+}
+
+fn wildcard_glob_match(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_idx, mut match_idx) = (None, 0usize);
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(s_idx) = star_idx {
+            pi = s_idx + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn matches_blacklist_host(rule_host: &str, url_host: &str, url_host_port: &str) -> bool {
+    let r = rule_host.trim().to_ascii_lowercase();
+    if r.is_empty() {
+        return false;
+    }
+    let has_port = r.contains(':') && !r.starts_with('[')
+        || r.starts_with('[') && r.contains("]:");
+    let target = if has_port { url_host_port } else { url_host };
+
+    if r.contains('*') || r.contains('?') {
+        if let Some(base) = r.strip_prefix("*.") {
+            if url_host == base {
+                return true;
+            }
+        }
+        return wildcard_glob_match(&r, target);
+    }
+
+    if let Some(base) = r.strip_prefix('.') {
+        return url_host == base || url_host.ends_with(&format!(".{base}"));
+    }
+
+    target == r || (!has_port && url_host.ends_with(&format!(".{r}")))
+}
+
+/// 判断给定 URL 是否命中浏览器监听黑名单规则列表
+pub fn is_url_matched_by_browser_blacklist(raw_url: &str, blacklist: &[String]) -> bool {
+    if blacklist.is_empty() {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return false;
+    };
+    let host_port = match parsed.port() {
+        Some(p) => format!("{host}:{p}"),
+        None => host.clone(),
+    };
+    let path = parsed.path().to_ascii_lowercase();
+
+    for rule in blacklist {
+        let r = rule.trim().to_ascii_lowercase();
+        if r.is_empty() {
+            continue;
+        }
+        let (rule_host, rule_path) = match r.split_once('/') {
+            Some((h, p)) => (h, Some(format!("/{p}"))),
+            None => (r.as_str(), None),
+        };
+        if !matches_blacklist_host(rule_host, &host, &host_port) {
+            continue;
+        }
+        match rule_path {
+            None => return true,
+            Some(rp) if rp == "/" => return true,
+            Some(rp) => {
+                if rp.contains('*') || rp.contains('?') {
+                    if wildcard_glob_match(&rp, &path) {
+                        return true;
+                    }
+                } else if path.starts_with(&rp) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BtTrackerSubscription {
+    pub url: String,
+    #[serde(default)]
+    pub cached_trackers: Vec<String>,
+    #[serde(default)]
+    pub last_updated_at: Option<i64>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+/// 校验 Tracker 订阅地址（仅支持 http / https）
+pub fn validate_tracker_subscription_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请输入 Tracker 订阅地址".into());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|_| "订阅地址格式无效".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "不支持的订阅协议 '{}'，仅支持 http:// 或 https://",
+            parsed.scheme()
+        ));
+    }
+    if parsed.host_str().is_none_or(|h| h.is_empty()) {
+        return Err("订阅地址缺少有效主机名".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// 校验单条 BT Tracker 地址（支持 http / https / 显式带端口的 udp）
+pub fn validate_single_tracker_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Tracker 地址不能为空".into());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|_| format!("格式无效: {trimmed}"))?;
+    match parsed.scheme() {
+        "http" | "https" => {
+            if parsed.host_str().is_none_or(|h| h.is_empty()) {
+                return Err("缺少有效主机名".into());
+            }
+            Ok(trimmed.to_string())
+        }
+        "udp" => {
+            if parsed.host_str().is_none_or(|h| h.is_empty()) {
+                return Err("缺少有效主机名".into());
+            }
+            if parsed.port().is_none() {
+                return Err(
+                    "UDP Tracker 必须显式包含端口号，如 udp://tracker.example.com:1337/announce"
+                        .into(),
+                );
+            }
+            Ok(trimmed.to_string())
+        }
+        "ws" | "wss" => Err(
+            "当前 BT 引擎暂不支持 ws/wss WebTorrent Tracker，请使用 http(s):// 或 udp://".into(),
+        ),
+        other => Err(format!(
+            "不支持的 Tracker 协议 '{other}'，仅支持 http / https / udp"
+        )),
+    }
+}
+
+/// 解析用户在文本框中按行填写的自定义 Tracker（严格校验每行格式并去重）
+pub fn parse_custom_trackers_multiline(raw: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let valid = validate_single_tracker_url(trimmed)
+            .map_err(|err| format!("第 {} 行 Tracker 地址无效：{err}", idx + 1))?;
+        if seen.insert(valid.clone()) {
+            out.push(valid);
+        }
+    }
+    Ok(out)
+}
+
+/// 解析远程 Tracker 订阅响应文本（兼容逐行列表、空行分隔、注释行及 Aria2 逗号分隔格式）
+pub fn parse_subscription_trackers_body(body: &str) -> Vec<String> {
+    let cleaned = body.strip_prefix('\u{feff}').unwrap_or(body);
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    for raw_line in cleaned.lines() {
+        let line = raw_line.trim();
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.starts_with(';')
+            || line.starts_with("//")
+        {
+            continue;
+        }
+
+        let lower = line.to_ascii_lowercase();
+        let is_comma_separated = lower.contains(",http://")
+            || lower.contains(",https://")
+            || lower.contains(",udp://")
+            || lower.contains(",ws://")
+            || lower.contains(",wss://")
+            || lower.contains(", http://")
+            || lower.contains(", https://")
+            || lower.contains(", udp://")
+            || lower.contains(", ws://")
+            || lower.contains(", wss://");
+
+        let tokens: Box<dyn Iterator<Item = &str>> = if is_comma_separated {
+            Box::new(line.split(','))
+        } else {
+            Box::new(line.split_whitespace())
+        };
+
+        for token in tokens {
+            let trimmed = token.trim().trim_matches(|c| c == '"' || c == '\'');
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(valid) = validate_single_tracker_url(trimmed) {
+                if seen.insert(valid.clone()) {
+                    out.push(valid);
+                }
+            }
+        }
+    }
+
+    out
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppPreferences {
     pub max_concurrent_tasks: usize,
@@ -670,6 +1135,148 @@ pub struct AppPreferences {
     pub close_remember_choice: bool,
     #[serde(default)]
     pub close_window_action: CloseWindowAction,
+    #[serde(default)]
+    pub associate_torrent_files: bool,
+    #[serde(default)]
+    pub bt_tracker_subscriptions: Vec<BtTrackerSubscription>,
+    #[serde(default)]
+    pub bt_custom_trackers: String,
+    #[serde(default = "default_ed2k_servers_text")]
+    pub ed2k_servers: String,
+    #[serde(default = "default_ed2k_server_met_urls_text")]
+    pub ed2k_server_met_urls: String,
+    #[serde(default = "default_ed2k_nodes_dat_urls_text")]
+    pub ed2k_nodes_dat_urls: String,
+    #[serde(default)]
+    pub ed2k_cached_met_servers: Vec<String>,
+    #[serde(default)]
+    pub ed2k_cached_kad_nodes: Vec<Ed2kKadNode>,
+    #[serde(default)]
+    pub ed2k_last_sync_at: Option<i64>,
+    #[serde(default)]
+    pub browser_blacklist: String,
+}
+
+impl AppPreferences {
+    pub fn direct_ed2k_server_list(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for line in self.ed2k_servers.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Ok(ep) = validate_ed2k_server_entry(trimmed) {
+                if seen.insert(ep.clone()) {
+                    out.push(ep);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn ed2k_server_met_url_list(&self) -> Vec<String> {
+        parse_http_urls_multiline(&self.ed2k_server_met_urls, "server.met 源").unwrap_or_default()
+    }
+
+    pub fn ed2k_nodes_dat_url_list(&self) -> Vec<String> {
+        parse_http_urls_multiline(&self.ed2k_nodes_dat_urls, "nodes.dat 源").unwrap_or_default()
+    }
+
+    pub fn effective_ed2k_servers(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for raw in self
+            .direct_ed2k_server_list()
+            .into_iter()
+            .chain(self.ed2k_cached_met_servers.iter().cloned())
+        {
+            if let Ok(ep) = validate_ed2k_server_entry(&raw) {
+                if seen.insert(ep.clone()) {
+                    out.push(ep);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn build_ed2k_runtime_config(&self) -> Ed2kRuntimeConfig {
+        Ed2kRuntimeConfig {
+            servers: self.effective_ed2k_servers(),
+            server_met_urls: self.ed2k_server_met_url_list(),
+            nodes_dat_urls: self.ed2k_nodes_dat_url_list(),
+            kad_nodes: self.ed2k_cached_kad_nodes.clone(),
+        }
+    }
+
+    pub fn browser_blacklist_rules(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for line in self.browser_blacklist.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Ok(rules) = parse_browser_blacklist_multiline(trimmed) {
+                for r in rules {
+                    if seen.insert(r.clone()) {
+                        out.push(r);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn custom_bt_tracker_list(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for line in self.bt_custom_trackers.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Ok(valid) = validate_single_tracker_url(trimmed) {
+                if seen.insert(valid.clone()) {
+                    out.push(valid);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn subscribed_bt_tracker_list(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for sub in &self.bt_tracker_subscriptions {
+            for tr in &sub.cached_trackers {
+                if let Ok(valid) = validate_single_tracker_url(tr) {
+                    if seen.insert(valid.clone()) {
+                        out.push(valid);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn effective_bt_trackers(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for tr in self
+            .custom_bt_tracker_list()
+            .into_iter()
+            .chain(self.subscribed_bt_tracker_list())
+        {
+            if seen.insert(tr.clone()) {
+                out.push(tr);
+                if out.len() >= MAX_EXTRA_BT_TRACKERS {
+                    break;
+                }
+            }
+        }
+        out
+    }
 }
 
 impl Default for AppPreferences {
@@ -695,6 +1302,16 @@ impl Default for AppPreferences {
             use_server_time: false,
             close_remember_choice: false,
             close_window_action: CloseWindowAction::MinimizeToTray,
+            associate_torrent_files: false,
+            bt_tracker_subscriptions: Vec::new(),
+            bt_custom_trackers: String::new(),
+            ed2k_servers: default_ed2k_servers_text(),
+            ed2k_server_met_urls: default_ed2k_server_met_urls_text(),
+            ed2k_nodes_dat_urls: default_ed2k_nodes_dat_urls_text(),
+            ed2k_cached_met_servers: Vec::new(),
+            ed2k_cached_kad_nodes: Vec::new(),
+            ed2k_last_sync_at: None,
+            browser_blacklist: String::new(),
         }
     }
 }
@@ -739,6 +1356,151 @@ mod tests {
         assert!(!prefs.use_server_time);
         assert!(!prefs.close_remember_choice);
         assert_eq!(prefs.close_window_action, CloseWindowAction::MinimizeToTray);
+        assert!(!prefs.associate_torrent_files);
+        assert!(prefs.bt_tracker_subscriptions.is_empty());
+        assert!(prefs.bt_custom_trackers.is_empty());
+        assert_eq!(prefs.ed2k_servers, default_ed2k_servers_text());
+        assert_eq!(prefs.ed2k_server_met_urls, default_ed2k_server_met_urls_text());
+        assert_eq!(prefs.ed2k_nodes_dat_urls, default_ed2k_nodes_dat_urls_text());
+        assert!(prefs.browser_blacklist.is_empty());
+
+        let cleared_json = r#"{
+            "max_concurrent_tasks": 3,
+            "default_threads_per_task": 8,
+            "default_save_dir": "D:/Downloads",
+            "post_complete_action": "None",
+            "ed2k_servers": "",
+            "ed2k_server_met_urls": "",
+            "ed2k_nodes_dat_urls": ""
+        }"#;
+        let cleared: AppPreferences = serde_json::from_str(cleared_json).expect("deserialize cleared");
+        assert!(cleared.ed2k_servers.is_empty());
+        assert!(cleared.ed2k_server_met_urls.is_empty());
+        assert!(cleared.ed2k_nodes_dat_urls.is_empty());
+    }
+
+    #[test]
+    fn test_ed2k_parsers_and_browser_blacklist_matching() {
+        assert_eq!(
+            validate_ed2k_server_entry("ed2k://|server|45.82.80.155|5687|/"),
+            Ok("45.82.80.155:5687".into())
+        );
+        assert_eq!(
+            validate_ed2k_server_entry("server://my.ed2k.local:4661/"),
+            Ok("my.ed2k.local:4661".into())
+        );
+        assert_eq!(
+            validate_ed2k_server_entry("127.0.0.1:4661"),
+            Ok("127.0.0.1:4661".into())
+        );
+        assert!(validate_ed2k_server_entry("127.0.0.1:0").is_err());
+        assert!(validate_ed2k_server_entry("no-port-host").is_err());
+
+        let srvs = parse_ed2k_servers_multiline(
+            "# comment\ned2k://|server|1.2.3.4|4661|/\n1.2.3.4:4661\nserver://5.6.7.8:4232\n",
+        )
+        .expect("parse ed2k servers");
+        assert_eq!(srvs, vec!["1.2.3.4:4661", "5.6.7.8:4232"]);
+        assert!(parse_ed2k_servers_multiline("bad-entry").is_err());
+
+        let met_urls = parse_http_urls_multiline(
+            "http://a.example.com/server.met\n# skip\nhttps://b.example.com/server.met\nhttp://a.example.com/server.met",
+            "server.met 源",
+        )
+        .expect("parse met urls");
+        assert_eq!(met_urls.len(), 2);
+        assert!(parse_http_urls_multiline("ftp://bad/server.met", "server.met 源").is_err());
+
+        let bl = parse_browser_blacklist_multiline(
+            "# internal\nhttps://Example.com/\n*.cdn.test.org\n192.168.1.*\nintra.local:8080\nfiles.site.com/private/\n",
+        )
+        .expect("parse blacklist");
+        assert_eq!(
+            bl,
+            vec![
+                "example.com",
+                "*.cdn.test.org",
+                "192.168.1.*",
+                "intra.local:8080",
+                "files.site.com/private/",
+            ]
+        );
+        assert!(parse_browser_blacklist_multiline("bad rule with space").is_err());
+        assert!(parse_browser_blacklist_multiline("ftp://").is_err());
+
+        assert!(is_url_matched_by_browser_blacklist("https://example.com/a.zip", &bl));
+        assert!(is_url_matched_by_browser_blacklist("https://dl.example.com/a.zip", &bl));
+        assert!(!is_url_matched_by_browser_blacklist("https://notexample.com/a.zip", &bl));
+        assert!(is_url_matched_by_browser_blacklist("https://cdn.test.org/file.bin", &bl));
+        assert!(is_url_matched_by_browser_blacklist("https://edge1.cdn.test.org/file.bin", &bl));
+        assert!(is_url_matched_by_browser_blacklist("http://192.168.1.42/rom.iso", &bl));
+        assert!(!is_url_matched_by_browser_blacklist("http://192.168.2.42/rom.iso", &bl));
+        assert!(is_url_matched_by_browser_blacklist("http://intra.local:8080/dl.7z", &bl));
+        assert!(!is_url_matched_by_browser_blacklist("http://intra.local:9090/dl.7z", &bl));
+        assert!(is_url_matched_by_browser_blacklist("https://files.site.com/private/doc.pdf", &bl));
+        assert!(!is_url_matched_by_browser_blacklist("https://files.site.com/public/doc.pdf", &bl));
+    }
+
+    #[test]
+    fn test_bt_tracker_validation_and_subscription_parsing() {
+        assert!(validate_tracker_subscription_url("https://cf.trackerslist.com/best.txt").is_ok());
+        assert!(validate_tracker_subscription_url("http://127.0.0.1:8080/trackers.txt").is_ok());
+        assert!(validate_tracker_subscription_url("ftp://example.com/list.txt").is_err());
+        assert!(validate_tracker_subscription_url("   ").is_err());
+
+        assert!(validate_single_tracker_url("https://tr.example.com:443/announce").is_ok());
+        assert!(validate_single_tracker_url("http://127.0.0.1:6969/announce").is_ok());
+        assert!(validate_single_tracker_url("udp://tracker.opentrackr.org:1337/announce").is_ok());
+        assert!(validate_single_tracker_url("udp://tracker.opentrackr.org/announce").is_err());
+        assert!(validate_single_tracker_url("wss://tracker.openwebtorrent.com").is_err());
+        assert!(validate_single_tracker_url("ws://tracker.openwebtorrent.com").is_err());
+
+        let parsed = parse_custom_trackers_multiline(
+            "\n# 注释行\nudp://a.example.com:1337/announce\nhttps://b.example.com/announce\nudp://a.example.com:1337/announce\n",
+        )
+        .expect("parse custom trackers");
+        assert_eq!(
+            parsed,
+            vec![
+                "udp://a.example.com:1337/announce",
+                "https://b.example.com/announce"
+            ]
+        );
+        assert!(
+            parse_custom_trackers_multiline("https://ok.example.com/announce\nudp://missing.port/announce")
+                .is_err()
+        );
+
+        let sub_body = "\u{feff}# trackerslist\n\nudp://s1.example.com:6969/announce\n\n// comment\n; aria2\nhttps://s2.example.com/announce, udp://s3.example.com:1337/announce, wss://skip.example.com\nudp://missing-port.example.com/announce\nhttps://s2.example.com/announce\n";
+        let sub_parsed = parse_subscription_trackers_body(sub_body);
+        assert_eq!(
+            sub_parsed,
+            vec![
+                "udp://s1.example.com:6969/announce",
+                "https://s2.example.com/announce",
+                "udp://s3.example.com:1337/announce",
+            ]
+        );
+
+        let prefs = AppPreferences {
+            bt_custom_trackers: "https://s2.example.com/announce\nhttp://custom.example.com/announce\n".into(),
+            bt_tracker_subscriptions: vec![BtTrackerSubscription {
+                url: "https://sub.example.com/best.txt".into(),
+                cached_trackers: sub_parsed,
+                last_updated_at: Some(1),
+                last_error: None,
+            }],
+            ..AppPreferences::default()
+        };
+        assert_eq!(
+            prefs.effective_bt_trackers(),
+            vec![
+                "https://s2.example.com/announce",
+                "http://custom.example.com/announce",
+                "udp://s1.example.com:6969/announce",
+                "udp://s3.example.com:1337/announce",
+            ]
+        );
     }
 
     #[test]

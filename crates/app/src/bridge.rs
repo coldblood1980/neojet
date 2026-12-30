@@ -49,13 +49,16 @@ pub fn launch_background_engine() -> Result<BootstrappedEngine> {
         enabled: preferences.browser_intercept_enabled,
         auto_start: preferences.browser_silent_download,
         min_size_mb: preferences.browser_min_size_mb,
+        blacklist: preferences.browser_blacklist_rules(),
     };
-    ipc_metrics.update_browser_settings(browser_settings);
+    ipc_metrics.update_browser_settings(browser_settings.clone());
     save_browser_takeover_settings_file(&app_data_dir, &browser_settings);
     let ipc_metrics_for_srv = Arc::clone(&ipc_metrics);
 
     let (ready_tx, ready_rx) = std_mpsc::sync_channel(1);
     let bt_session_dir = app_data_dir.join("bt_session");
+    let bt_extra_trackers_for_cfg = preferences.effective_bt_trackers();
+    let ed2k_config_for_cfg = preferences.build_ed2k_runtime_config();
     let dl_dir_for_cfg = preferences.default_save_dir.clone();
     let speed_limit_for_cfg = preferences.global_speed_limit_bps;
     let proxy_for_cfg = preferences.proxy.clone();
@@ -96,6 +99,8 @@ pub fn launch_background_engine() -> Result<BootstrappedEngine> {
                     default_save_dir: Some(dl_dir_for_cfg),
                     bt_session_dir: Some(bt_session_dir),
                     disable_bt_dht: false,
+                    bt_extra_trackers: bt_extra_trackers_for_cfg,
+                    ed2k_config: Some(ed2k_config_for_cfg),
                     proxy: proxy_for_cfg,
                     ytdlp_path: ytdlp_for_cfg,
                     ffmpeg_path: ffmpeg_for_cfg,

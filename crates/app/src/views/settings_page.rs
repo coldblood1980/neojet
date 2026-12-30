@@ -1,11 +1,12 @@
 use crate::store::{AppStore, SettingsSection};
 use crate::window_mgr;
+use chrono::{Local, TimeZone};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, Theme, ThemeMode,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, InputState},
+    input::{Input, InputState, Textarea, TextareaState},
     scroll::ScrollableElement as _,
     switch::Switch,
     v_flex,
@@ -13,9 +14,13 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use neojet_core::{
-    AppPreferences, AppThemeMode, CloseWindowAction, CustomProxyScheme, PostCompleteAction,
-    ProxyMode, ProxySettings, YtDlpEnvStatus,
+    AppPreferences, AppThemeMode, BtTrackerSubscription, CloseWindowAction, CustomProxyScheme,
+    PostCompleteAction, ProxyMode, ProxySettings, YtDlpEnvStatus, default_ed2k_nodes_dat_urls_text,
+    default_ed2k_server_met_urls_text, default_ed2k_servers_text, normalize_multiline_entries,
+    parse_browser_blacklist_multiline, parse_custom_trackers_multiline,
+    parse_ed2k_servers_multiline, parse_http_urls_multiline, validate_tracker_subscription_url,
 };
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 /// 全窗口内嵌式「Neojet 全局设置」页面，集中管理软件全部设置项
@@ -36,6 +41,14 @@ pub struct SettingsPage {
     ytdlp_path_input: Entity<InputState>,
     ffmpeg_path_input: Entity<InputState>,
     browser_min_size_input: Entity<InputState>,
+    bt_sub_url_input: Entity<InputState>,
+    bt_custom_trackers_input: Entity<TextareaState>,
+    refreshing_bt_subs: HashSet<String>,
+    ed2k_servers_input: Entity<TextareaState>,
+    ed2k_server_met_input: Entity<TextareaState>,
+    ed2k_nodes_dat_input: Entity<TextareaState>,
+    browser_blacklist_input: Entity<TextareaState>,
+    syncing_ed2k_sources: bool,
 
     // 代理表单草稿枚举（点击“保存设置”时校验并应用）
     proxy_mode: ProxyMode,
@@ -132,6 +145,46 @@ impl SettingsPage {
                 .placeholder("0 ~ 10240（0 表示接管所有大小）")
                 .default_value(current.browser_min_size_mb.to_string())
         });
+        let bt_sub_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("输入 http(s):// Tracker 订阅列表地址，例如 https://cf.trackerslist.com/best.txt")
+        });
+        let bt_custom_trackers_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(6)
+                .placeholder(
+                    "每行输入一条 Tracker 地址，例如：\nudp://tracker.opentrackr.org:1337/announce\nhttps://tr.abiir.top:443/announce\n# 井号开头为注释行",
+                )
+                .default_value(current.bt_custom_trackers.clone())
+        });
+        let ed2k_servers_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(5)
+                .placeholder(
+                    "每行输入一条 eD2k 服务器地址，例如：\ned2k://|server|45.82.80.155|5687|/\n145.239.2.134:4661",
+                )
+                .default_value(current.ed2k_servers.clone())
+        });
+        let ed2k_server_met_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(4)
+                .placeholder("每行输入一条 server.met 订阅地址，例如：\nhttp://upd.emule-security.org/server.met")
+                .default_value(current.ed2k_server_met_urls.clone())
+        });
+        let ed2k_nodes_dat_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(4)
+                .placeholder("每行输入一条 nodes.dat Kad 节点源地址，例如：\nhttp://upd.emule-security.org/nodes.dat")
+                .default_value(current.ed2k_nodes_dat_urls.clone())
+        });
+        let browser_blacklist_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(6)
+                .placeholder(
+                    "每行输入一条网站规则，命中的下载将交回浏览器原生下载，例如：\nexample.com\n*.internal.local\n192.168.1.*\nfiles.site.com/private/\n# 井号开头为注释行",
+                )
+                .default_value(current.browser_blacklist.clone())
+        });
 
         let weak_self = cx.weak_entity();
         window
@@ -167,6 +220,14 @@ impl SettingsPage {
             ytdlp_path_input,
             ffmpeg_path_input,
             browser_min_size_input,
+            bt_sub_url_input,
+            bt_custom_trackers_input,
+            refreshing_bt_subs: HashSet::new(),
+            ed2k_servers_input,
+            ed2k_server_met_input,
+            ed2k_nodes_dat_input,
+            browser_blacklist_input,
+            syncing_ed2k_sources: false,
             proxy_mode: current.proxy.mode,
             proxy_scheme: current.proxy.scheme,
             ytdlp_env_checked: false,
@@ -227,6 +288,18 @@ impl SettingsPage {
         self.browser_min_size_input.update(cx, |s, cx| {
             s.set_value(p.browser_min_size_mb.to_string(), window, cx)
         });
+        self.bt_sub_url_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.bt_custom_trackers_input
+            .update(cx, |s, cx| s.set_value(p.bt_custom_trackers.clone(), window, cx));
+        self.ed2k_servers_input
+            .update(cx, |s, cx| s.set_value(p.ed2k_servers.clone(), window, cx));
+        self.ed2k_server_met_input
+            .update(cx, |s, cx| s.set_value(p.ed2k_server_met_urls.clone(), window, cx));
+        self.ed2k_nodes_dat_input
+            .update(cx, |s, cx| s.set_value(p.ed2k_nodes_dat_urls.clone(), window, cx));
+        self.browser_blacklist_input
+            .update(cx, |s, cx| s.set_value(p.browser_blacklist.clone(), window, cx));
     }
 
     fn has_unsaved_form_changes(&self, cx: &App) -> bool {
@@ -260,6 +333,12 @@ impl SettingsPage {
             || self.ffmpeg_path_input.read(cx).value().trim() != saved_ffmpeg.trim()
             || self.browser_min_size_input.read(cx).value().trim()
                 != p.browser_min_size_mb.to_string()
+            || self.bt_custom_trackers_input.read(cx).value().trim()
+                != p.bt_custom_trackers.trim()
+            || self.ed2k_servers_input.read(cx).value().trim() != p.ed2k_servers.trim()
+            || self.ed2k_server_met_input.read(cx).value().trim() != p.ed2k_server_met_urls.trim()
+            || self.ed2k_nodes_dat_input.read(cx).value().trim() != p.ed2k_nodes_dat_urls.trim()
+            || self.browser_blacklist_input.read(cx).value().trim() != p.browser_blacklist.trim()
     }
 
     fn probe_ytdlp_env(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -479,6 +558,79 @@ impl SettingsPage {
             }
         };
 
+        let custom_trackers_raw = self.bt_custom_trackers_input.read(cx).value().to_string();
+        let bt_custom_trackers = match parse_custom_trackers_multiline(&custom_trackers_raw) {
+            Ok(list) => list.join("\n"),
+            Err(msg) => {
+                self.error_msg = Some(msg);
+                self.feedback_msg = None;
+                self.store.update(cx, |s, cx| {
+                    s.active_settings_section = SettingsSection::BitTorrent;
+                    cx.notify();
+                });
+                cx.notify();
+                return;
+            }
+        };
+
+        let ed2k_servers_raw = self.ed2k_servers_input.read(cx).value().to_string();
+        if let Err(msg) = parse_ed2k_servers_multiline(&ed2k_servers_raw) {
+            self.error_msg = Some(msg);
+            self.feedback_msg = None;
+            self.store.update(cx, |s, cx| {
+                s.active_settings_section = SettingsSection::Ed2k;
+                cx.notify();
+            });
+            cx.notify();
+            return;
+        }
+        let ed2k_servers = normalize_multiline_entries(&ed2k_servers_raw);
+
+        let ed2k_met_raw = self.ed2k_server_met_input.read(cx).value().to_string();
+        let ed2k_server_met_urls = match parse_http_urls_multiline(&ed2k_met_raw, "server.met 源") {
+            Ok(list) => list.join("\n"),
+            Err(msg) => {
+                self.error_msg = Some(msg);
+                self.feedback_msg = None;
+                self.store.update(cx, |s, cx| {
+                    s.active_settings_section = SettingsSection::Ed2k;
+                    cx.notify();
+                });
+                cx.notify();
+                return;
+            }
+        };
+
+        let ed2k_nodes_raw = self.ed2k_nodes_dat_input.read(cx).value().to_string();
+        let ed2k_nodes_dat_urls = match parse_http_urls_multiline(&ed2k_nodes_raw, "nodes.dat 源") {
+            Ok(list) => list.join("\n"),
+            Err(msg) => {
+                self.error_msg = Some(msg);
+                self.feedback_msg = None;
+                self.store.update(cx, |s, cx| {
+                    s.active_settings_section = SettingsSection::Ed2k;
+                    cx.notify();
+                });
+                cx.notify();
+                return;
+            }
+        };
+
+        let browser_bl_raw = self.browser_blacklist_input.read(cx).value().to_string();
+        let browser_blacklist = match parse_browser_blacklist_multiline(&browser_bl_raw) {
+            Ok(list) => list.join("\n"),
+            Err(msg) => {
+                self.error_msg = Some(msg);
+                self.feedback_msg = None;
+                self.store.update(cx, |s, cx| {
+                    s.active_settings_section = SettingsSection::Browser;
+                    cx.notify();
+                });
+                cx.notify();
+                return;
+            }
+        };
+
         let new_prefs = AppPreferences {
             max_concurrent_tasks,
             default_threads_per_task,
@@ -497,6 +649,16 @@ impl SettingsPage {
             use_server_time: current.use_server_time,
             close_remember_choice: current.close_remember_choice,
             close_window_action: current.close_window_action,
+            associate_torrent_files: current.associate_torrent_files,
+            bt_tracker_subscriptions: current.bt_tracker_subscriptions,
+            bt_custom_trackers,
+            ed2k_servers,
+            ed2k_server_met_urls,
+            ed2k_nodes_dat_urls,
+            ed2k_cached_met_servers: current.ed2k_cached_met_servers,
+            ed2k_cached_kad_nodes: current.ed2k_cached_kad_nodes,
+            ed2k_last_sync_at: current.ed2k_last_sync_at,
+            browser_blacklist,
         };
 
         self.store.update(cx, |s, cx| {
@@ -511,6 +673,9 @@ impl SettingsPage {
     }
 
     fn reset_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.store.read(cx).preferences.associate_torrent_files {
+            let _ = neojet_platform::sync_torrent_file_association(false);
+        }
         let defaults = AppPreferences::default();
         Theme::change(ThemeMode::Light, Some(window), cx);
         window_mgr::set_dropzone_visible(self.store.clone(), defaults.show_dropzone, cx);
@@ -637,6 +802,18 @@ impl SettingsPage {
                 "settings-nav-download",
                 "下载与限速",
                 IconName::Gauge,
+            ),
+            (
+                SettingsSection::BitTorrent,
+                "settings-nav-bt",
+                "BT 下载设置",
+                IconName::Magnet,
+            ),
+            (
+                SettingsSection::Ed2k,
+                "settings-nav-ed2k",
+                "eD2k 电驴设置",
+                IconName::Share2,
             ),
             (
                 SettingsSection::Proxy,
@@ -1087,6 +1264,813 @@ impl SettingsPage {
             .child(speed_card)
     }
 
+    fn refresh_bt_subscription(
+        &mut self,
+        sub_url: String,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.refreshing_bt_subs.insert(sub_url.clone()) {
+            return;
+        }
+        self.error_msg = None;
+        self.feedback_msg = Some("正在拉取并解析 Tracker 订阅列表...".into());
+        cx.notify();
+
+        let engine = self.store.read(cx).engine.clone();
+        let store = self.store.clone();
+        let win_handle = window.window_handle();
+        let url_key = sub_url.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = engine
+                .fetch_tracker_subscription(sub_url.clone())
+                .await
+                .map_err(|e| e.to_string());
+            let count_opt = res.as_ref().ok().map(|v| v.len());
+            let err_opt = res.as_ref().err().cloned();
+
+            let _ = store.update(cx, |s, cx| {
+                s.apply_tracker_subscription_result(&sub_url, res);
+                cx.notify();
+            });
+            let _ = this.update(cx, |page, cx| {
+                page.refreshing_bt_subs.remove(&url_key);
+                if let Some(cnt) = count_opt {
+                    page.error_msg = None;
+                    page.feedback_msg = Some(format!("✓ Tracker 订阅更新成功，解析到 {cnt} 条有效地址"));
+                } else if let Some(err) = err_opt {
+                    page.feedback_msg = None;
+                    page.error_msg = Some(format!("Tracker 订阅更新失败: {err}"));
+                }
+                cx.notify();
+            });
+            let _ = cx.update_window(win_handle, |_, window, _| {
+                window.refresh();
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_all_bt_subscriptions(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let urls: Vec<String> = self
+            .store
+            .read(cx)
+            .preferences
+            .bt_tracker_subscriptions
+            .iter()
+            .map(|s| s.url.clone())
+            .collect();
+        if urls.is_empty() {
+            return;
+        }
+        for url in urls {
+            self.refresh_bt_subscription(url, window, cx);
+        }
+    }
+
+    fn add_bt_tracker_subscription(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.bt_sub_url_input.read(cx).value().to_string();
+        let valid_url = match validate_tracker_subscription_url(&raw) {
+            Ok(u) => u,
+            Err(msg) => {
+                self.feedback_msg = None;
+                self.error_msg = Some(msg);
+                cx.notify();
+                return;
+            }
+        };
+
+        let exists = self
+            .store
+            .read(cx)
+            .preferences
+            .bt_tracker_subscriptions
+            .iter()
+            .any(|s| s.url.eq_ignore_ascii_case(&valid_url));
+        if exists {
+            self.feedback_msg = None;
+            self.error_msg = Some("该 Tracker 订阅地址已存在，无需重复添加".into());
+            cx.notify();
+            return;
+        }
+
+        self.store.update(cx, |s, cx| {
+            s.preferences
+                .bt_tracker_subscriptions
+                .push(BtTrackerSubscription {
+                    url: valid_url.clone(),
+                    cached_trackers: Vec::new(),
+                    last_updated_at: None,
+                    last_error: None,
+                });
+            let _ = s.storage.save_preferences(&s.preferences);
+            cx.notify();
+        });
+        self.bt_sub_url_input
+            .update(cx, |st, cx| st.set_value("", window, cx));
+        self.refresh_bt_subscription(valid_url, window, cx);
+    }
+
+    fn remove_bt_tracker_subscription(&mut self, url: String, cx: &mut Context<Self>) {
+        self.refreshing_bt_subs.remove(&url);
+        self.store.update(cx, |s, cx| {
+            s.preferences.bt_tracker_subscriptions.retain(|item| item.url != url);
+            let _ = s.storage.save_preferences(&s.preferences);
+            s.sync_bt_trackers_to_engine();
+            cx.notify();
+        });
+        self.error_msg = None;
+        self.feedback_msg = Some("已删除该 Tracker 订阅地址并更新生效列表".into());
+        cx.notify();
+    }
+
+    fn apply_custom_bt_trackers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.bt_custom_trackers_input.read(cx).value().to_string();
+        let parsed = match parse_custom_trackers_multiline(&raw) {
+            Ok(list) => list,
+            Err(msg) => {
+                self.feedback_msg = None;
+                self.error_msg = Some(msg);
+                cx.notify();
+                return;
+            }
+        };
+        let normalized = parsed.join("\n");
+        let count = parsed.len();
+        self.store.update(cx, |s, cx| {
+            s.preferences.bt_custom_trackers = normalized.clone();
+            let _ = s.storage.save_preferences(&s.preferences);
+            s.sync_bt_trackers_to_engine();
+            cx.notify();
+        });
+        self.bt_custom_trackers_input
+            .update(cx, |st, cx| st.set_value(normalized, window, cx));
+        self.error_msg = None;
+        self.feedback_msg = Some(format!("✓ 已应用 {count} 条手动 Tracker，将在新建/重启 BT 任务时加速寻址"));
+        cx.notify();
+    }
+
+    fn render_bt_section(&self, cx: &mut Context<Self>) -> Div {
+        let prefs = self.store.read(cx).preferences.clone();
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let success = cx.theme().success;
+        let warning = cx.theme().warning;
+        let danger = cx.theme().danger;
+        let card_bg = cx.theme().secondary.opacity(0.28);
+        let row_bg = cx.theme().background;
+
+        let assoc_card = section_card(
+            "本机种子文件关联",
+            "开启后自动将当前用户的 .torrent 文件关联到 Neojet，双击本地种子文件即可唤起下载",
+            border,
+            card_bg,
+            muted,
+        )
+        .child(setting_control_row(
+            "关联本机 .torrent 种子文件",
+            "仅写入当前用户注册表（HKCU），无需管理员权限；关闭时自动恢复原有的默认关联",
+            muted,
+            Switch::new("sw-associate-torrent")
+                .checked(prefs.associate_torrent_files)
+                .on_click(cx.listener(|this, checked, _, cx| {
+                    let enable = *checked;
+                    match neojet_platform::sync_torrent_file_association(enable) {
+                        Ok(msg) => {
+                            this.store.update(cx, |s, cx| {
+                                s.preferences.associate_torrent_files = enable;
+                                let _ = s.storage.save_preferences(&s.preferences);
+                                cx.notify();
+                            });
+                            this.error_msg = None;
+                            this.feedback_msg = Some(msg);
+                        }
+                        Err(e) => {
+                            this.feedback_msg = None;
+                            this.error_msg = Some(format!("同步 .torrent 文件关联失败: {e}"));
+                        }
+                    }
+                    cx.notify();
+                })),
+        ));
+
+        let any_refreshing = !self.refreshing_bt_subs.is_empty();
+        let has_subs = !prefs.bt_tracker_subscriptions.is_empty();
+
+        let sub_presets = [
+            ("trackerslist 精选", "https://cf.trackerslist.com/best.txt"),
+            ("trackerslist 全量", "https://cf.trackerslist.com/all.txt"),
+            (
+                "GitHub 原始源",
+                "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt",
+            ),
+        ];
+        let mut preset_row = h_flex()
+            .gap_2()
+            .flex_wrap()
+            .items_center()
+            .w_full()
+            .child(div().text_xs().text_color(muted).child("常用订阅源填入:"));
+        for (idx, (label, preset_url)) in sub_presets.into_iter().enumerate() {
+            let input_ref = self.bt_sub_url_input.clone();
+            let target = preset_url.to_string();
+            preset_row = preset_row.child(
+                Button::new(("bt-sub-preset", idx))
+                    .outline()
+                    .xsmall()
+                    .label(label)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        input_ref.update(cx, |st, cx| {
+                            st.set_value(target.clone(), window, cx);
+                        });
+                        this.error_msg = None;
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let mut subs_list = v_flex().gap_2().w_full();
+        if prefs.bt_tracker_subscriptions.is_empty() {
+            subs_list = subs_list.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .p_3()
+                    .rounded(px(6.))
+                    .bg(row_bg)
+                    .border_1()
+                    .border_color(border)
+                    .text_xs()
+                    .text_color(muted)
+                    .child("尚未配置 Tracker 订阅地址。添加后 Neojet 会自动拉取并遵循全局代理设置，用于加速 BT 与磁力链接节点发现。"),
+            );
+        } else {
+            for (idx, sub) in prefs.bt_tracker_subscriptions.iter().enumerate() {
+                let is_syncing = self.refreshing_bt_subs.contains(&sub.url);
+                let cached_count = sub.cached_trackers.len();
+                let url_for_refresh = sub.url.clone();
+                let url_for_delete = sub.url.clone();
+
+                let (status_color, status_text) = if is_syncing {
+                    (warning, "● 正在同步最新 Tracker 列表...".to_string())
+                } else if let Some(err) = &sub.last_error {
+                    if cached_count > 0 {
+                        (warning, format!("● 同步失败（沿用缓存 {cached_count} 条）: {err}"))
+                    } else {
+                        (danger, format!("● 同步失败: {err}"))
+                    }
+                } else if let Some(ts_ms) = sub.last_updated_at {
+                    let dt_str = Local
+                        .timestamp_millis_opt(ts_ms)
+                        .single()
+                        .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+                        .unwrap_or_else(|| "刚刚".into());
+                    (
+                        success,
+                        format!("● 已生效 {cached_count} 条 Tracker · 更新于 {dt_str}"),
+                    )
+                } else {
+                    (muted, "● 等待首次同步".to_string())
+                };
+
+                subs_list = subs_list.child(
+                    h_flex()
+                        .w_full()
+                        .p_3()
+                        .gap_3()
+                        .justify_between()
+                        .items_center()
+                        .rounded(px(6.))
+                        .bg(row_bg)
+                        .border_1()
+                        .border_color(border)
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .whitespace_normal()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(sub.url.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .whitespace_normal()
+                                        .text_xs()
+                                        .text_color(status_color)
+                                        .child(status_text),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    Button::new(("bt-sub-refresh", idx))
+                                        .outline()
+                                        .xsmall()
+                                        .disabled(is_syncing)
+                                        .icon(Icon::new(IconName::RefreshCw))
+                                        .label("更新")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.refresh_bt_subscription(
+                                                url_for_refresh.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("bt-sub-delete", idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Icon::new(IconName::Trash))
+                                        .label("删除")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.remove_bt_tracker_subscription(
+                                                url_for_delete.clone(),
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        let sub_card = section_card(
+            "Tracker 订阅配置",
+            "支持逐行列表及 Aria2 逗号分隔格式，启动后及每 6 小时自动静默更新，拉取时自动遵循「网络代理」设置",
+            border,
+            card_bg,
+            muted,
+        )
+        .child(
+            h_flex()
+                .gap_2()
+                .w_full()
+                .items_center()
+                .child(div().flex_1().min_w_0().child(Input::new(&self.bt_sub_url_input)))
+                .child(
+                    Button::new("bt-sub-add-btn")
+                        .primary()
+                        .small()
+                        .icon(Icon::new(IconName::Plus))
+                        .label("添加订阅")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.add_bt_tracker_subscription(window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("bt-sub-refresh-all-btn")
+                        .outline()
+                        .small()
+                        .disabled(!has_subs || any_refreshing)
+                        .icon(Icon::new(IconName::RefreshCw))
+                        .label("立即更新")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.refresh_all_bt_subscriptions(window, cx);
+                        })),
+                ),
+        )
+        .child(preset_row)
+        .child(subs_list);
+
+        let effective_cnt = prefs.effective_bt_trackers().len();
+        let sub_cnt = prefs.subscribed_bt_tracker_list().len();
+        let custom_cnt = prefs.custom_bt_tracker_list().len();
+        let custom_input_clear = self.bt_custom_trackers_input.clone();
+
+        let custom_card = section_card(
+            "手动添加 Tracker",
+            "在下方文本框中每行填写一条 Tracker 地址（支持 http://、https:// 与显式带端口的 udp://，以 # 开头为注释）",
+            border,
+            card_bg,
+            muted,
+        )
+        .child(
+            div()
+                .w_full()
+                .child(Textarea::new(&self.bt_custom_trackers_input).h(px(148.))),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .gap_3()
+                .justify_between()
+                .items_center()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(format!(
+                            "当前全局共生效 {effective_cnt} 条加速 Tracker（订阅 {sub_cnt} 条 + 手动 {custom_cnt} 条，已自动去重）"
+                        )),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Button::new("bt-custom-clear-btn")
+                                .ghost()
+                                .small()
+                                .label("清空")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    custom_input_clear.update(cx, |st, cx| {
+                                        st.set_value("", window, cx);
+                                    });
+                                    this.error_msg = None;
+                                    this.feedback_msg = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("bt-custom-apply-btn")
+                                .primary()
+                                .small()
+                                .icon(Icon::new(IconName::Check))
+                                .label("应用 Tracker")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.apply_custom_bt_trackers(window, cx);
+                                })),
+                        ),
+                ),
+        );
+
+        v_flex()
+            .w_full()
+            .max_w(px(720.))
+            .gap_4()
+            .child(page_header(
+                "BT 下载设置",
+                "管理本机 .torrent 种子关联、Tracker 订阅源与自定义加速 Tracker 列表",
+                muted,
+            ))
+            .child(assoc_card)
+            .child(sub_card)
+            .child(custom_card)
+    }
+
+    fn apply_and_sync_ed2k_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.syncing_ed2k_sources {
+            return;
+        }
+        let raw_servers = self.ed2k_servers_input.read(cx).value().to_string();
+        if let Err(msg) = parse_ed2k_servers_multiline(&raw_servers) {
+            self.feedback_msg = None;
+            self.error_msg = Some(msg);
+            cx.notify();
+            return;
+        }
+        let norm_servers = normalize_multiline_entries(&raw_servers);
+
+        let raw_met = self.ed2k_server_met_input.read(cx).value().to_string();
+        let met_urls = match parse_http_urls_multiline(&raw_met, "server.met 源") {
+            Ok(list) => list,
+            Err(msg) => {
+                self.feedback_msg = None;
+                self.error_msg = Some(msg);
+                cx.notify();
+                return;
+            }
+        };
+        let norm_met = met_urls.join("\n");
+
+        let raw_nodes = self.ed2k_nodes_dat_input.read(cx).value().to_string();
+        let nodes_urls = match parse_http_urls_multiline(&raw_nodes, "nodes.dat 源") {
+            Ok(list) => list,
+            Err(msg) => {
+                self.feedback_msg = None;
+                self.error_msg = Some(msg);
+                cx.notify();
+                return;
+            }
+        };
+        let norm_nodes = nodes_urls.join("\n");
+
+        self.store.update(cx, |s, cx| {
+            s.preferences.ed2k_servers = norm_servers.clone();
+            s.preferences.ed2k_server_met_urls = norm_met.clone();
+            s.preferences.ed2k_nodes_dat_urls = norm_nodes.clone();
+            if met_urls.is_empty() {
+                s.preferences.ed2k_cached_met_servers.clear();
+            }
+            if nodes_urls.is_empty() {
+                s.preferences.ed2k_cached_kad_nodes.clear();
+            }
+            let _ = s.storage.save_preferences(&s.preferences);
+            s.sync_ed2k_config_to_engine();
+            cx.notify();
+        });
+        self.ed2k_servers_input
+            .update(cx, |st, cx| st.set_value(norm_servers, window, cx));
+        self.ed2k_server_met_input
+            .update(cx, |st, cx| st.set_value(norm_met, window, cx));
+        self.ed2k_nodes_dat_input
+            .update(cx, |st, cx| st.set_value(norm_nodes, window, cx));
+
+        if met_urls.is_empty() && nodes_urls.is_empty() {
+            self.error_msg = None;
+            self.feedback_msg = Some("✓ 已保存 eD2k 配置".into());
+            cx.notify();
+            return;
+        }
+
+        self.syncing_ed2k_sources = true;
+        self.error_msg = None;
+        self.feedback_msg = Some("正在拉取并解析 server.met / nodes.dat 源...".into());
+        cx.notify();
+
+        let engine = self.store.read(cx).engine.clone();
+        let store = self.store.clone();
+        let win_handle = window.window_handle();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let report_res = engine.sync_ed2k_sources(met_urls, nodes_urls).await;
+            match report_res {
+                Ok(report) => {
+                    let met_cnt = report.met_servers.len();
+                    let kad_cnt = report.kad_nodes.len();
+                    let err_cnt = report.errors.len();
+                    let first_err = report.errors.first().cloned();
+                    let _ = store.update(cx, |s, cx| {
+                        s.apply_ed2k_sync_report(report);
+                        cx.notify();
+                    });
+                    let _ = this.update(cx, |page, cx| {
+                        page.syncing_ed2k_sources = false;
+                        if err_cnt > 0 && met_cnt == 0 && kad_cnt == 0 {
+                            page.feedback_msg = None;
+                            page.error_msg = Some(format!(
+                                "eD2k 源同步失败: {}",
+                                first_err.unwrap_or_default()
+                            ));
+                        } else if err_cnt > 0 {
+                            page.error_msg = None;
+                            page.feedback_msg = Some(format!(
+                                "✓ 已同步 {met_cnt} 个服务器与 {kad_cnt} 个 Kad 节点（另有 {err_cnt} 个源失败）"
+                            ));
+                        } else {
+                            page.error_msg = None;
+                            page.feedback_msg = Some(format!(
+                                "✓ eD2k 源同步完成：解析到 {met_cnt} 个服务器与 {kad_cnt} 个 Kad 节点"
+                            ));
+                        }
+                        cx.notify();
+                    });
+                }
+                Err(e) => {
+                    let _ = this.update(cx, |page, cx| {
+                        page.syncing_ed2k_sources = false;
+                        page.feedback_msg = None;
+                        page.error_msg = Some(format!("eD2k 源同步失败: {e}"));
+                        cx.notify();
+                    });
+                }
+            }
+            let _ = cx.update_window(win_handle, |_, window, _| {
+                window.refresh();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_browser_blacklist(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.browser_blacklist_input.read(cx).value().to_string();
+        let parsed = match parse_browser_blacklist_multiline(&raw) {
+            Ok(list) => list,
+            Err(msg) => {
+                self.feedback_msg = None;
+                self.error_msg = Some(msg);
+                cx.notify();
+                return;
+            }
+        };
+        let count = parsed.len();
+        let normalized = parsed.join("\n");
+        self.store.update(cx, |s, cx| {
+            s.preferences.browser_blacklist = normalized.clone();
+            let _ = s.storage.save_preferences(&s.preferences);
+            s.save_browser_takeover_prefs();
+            cx.notify();
+        });
+        self.browser_blacklist_input
+            .update(cx, |st, cx| st.set_value(normalized, window, cx));
+        self.error_msg = None;
+        self.feedback_msg = Some(format!(
+            "✓ 已应用并同步 {count} 条浏览器监听黑名单规则（浏览器端实时生效）"
+        ));
+        cx.notify();
+    }
+
+    fn render_ed2k_section(&self, cx: &mut Context<Self>) -> Div {
+        let prefs = self.store.read(cx).preferences.clone();
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let success = cx.theme().success;
+        let card_bg = cx.theme().secondary.opacity(0.28);
+
+        let direct_cnt = prefs.direct_ed2k_server_list().len();
+        let met_cached_cnt = prefs.ed2k_cached_met_servers.len();
+        let effective_cnt = prefs.effective_ed2k_servers().len();
+        let kad_cnt = prefs.ed2k_cached_kad_nodes.len();
+        let sync_time_str = prefs
+            .ed2k_last_sync_at
+            .and_then(|ms| Local.timestamp_millis_opt(ms).single())
+            .map(|dt| format!(" · 上次同步 {}", dt.format("%Y-%m-%d %H:%M")))
+            .unwrap_or_default();
+
+        let srv_restore_input = self.ed2k_servers_input.clone();
+        let servers_card = section_card(
+            "eD2k 服务器地址",
+            "每行填写一条（支持 ed2k://|server|IP|端口|/、server://IP:端口 或 IP:端口）；下方已直接预填内置默认服务器，可自由编辑或清空",
+            border,
+            card_bg,
+            muted,
+        )
+        .child(
+            div()
+                .w_full()
+                .child(Textarea::new(&self.ed2k_servers_input).h(px(124.))),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .gap_3()
+                .justify_between()
+                .items_center()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(format!("已配置 {direct_cnt} 个直连服务器（含 server.met 去重共 {effective_cnt} 个生效）")),
+                )
+                .child(
+                    Button::new("ed2k-restore-servers-btn")
+                        .outline()
+                        .xsmall()
+                        .icon(Icon::new(IconName::RotateCcw))
+                        .label("恢复内置服务器")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            srv_restore_input.update(cx, |st, cx| {
+                                st.set_value(default_ed2k_servers_text(), window, cx);
+                            });
+                            this.error_msg = None;
+                            this.feedback_msg = None;
+                            cx.notify();
+                        })),
+                ),
+        );
+
+        let met_restore_input = self.ed2k_server_met_input.clone();
+        let met_card = section_card(
+            "server.met 服务器列表源",
+            "每行填写一条 http(s):// server.met 订阅地址，下方已预填内置源；同步后自动解析并补充可用 eD2k 服务器",
+            border,
+            card_bg,
+            muted,
+        )
+        .child(
+            div()
+                .w_full()
+                .child(Textarea::new(&self.ed2k_server_met_input).h(px(104.))),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .gap_3()
+                .justify_between()
+                .items_center()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_xs()
+                        .text_color(if met_cached_cnt > 0 { success } else { muted })
+                        .child(if met_cached_cnt > 0 {
+                            format!("● 已从 server.met 缓存 {met_cached_cnt} 个服务器{sync_time_str}")
+                        } else {
+                            "尚未从 server.met 同步服务器（启动后或点击下方「保存并同步源」自动拉取）".to_string()
+                        }),
+                )
+                .child(
+                    Button::new("ed2k-restore-met-btn")
+                        .outline()
+                        .xsmall()
+                        .icon(Icon::new(IconName::RotateCcw))
+                        .label("恢复内置 server.met 源")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            met_restore_input.update(cx, |st, cx| {
+                                st.set_value(default_ed2k_server_met_urls_text(), window, cx);
+                            });
+                            this.error_msg = None;
+                            this.feedback_msg = None;
+                            cx.notify();
+                        })),
+                ),
+        );
+
+        let nodes_restore_input = self.ed2k_nodes_dat_input.clone();
+        let nodes_card = section_card(
+            "nodes.dat Kad 节点源",
+            "每行填写一条 http(s):// nodes.dat 引导文件地址，下方已预填内置源；下载时将自动通过 Kademlia2 UDP 发现更多电驴节点",
+            border,
+            card_bg,
+            muted,
+        )
+        .child(
+            div()
+                .w_full()
+                .child(Textarea::new(&self.ed2k_nodes_dat_input).h(px(104.))),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .gap_3()
+                .justify_between()
+                .items_center()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_xs()
+                        .text_color(if kad_cnt > 0 { success } else { muted })
+                        .child(if kad_cnt > 0 {
+                            format!("● 已缓存 {kad_cnt} 个 Kad 引导节点{sync_time_str}")
+                        } else {
+                            "尚未从 nodes.dat 同步 Kad 引导节点（自动兼容 v0/v1/v2/v3 格式）".to_string()
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Button::new("ed2k-restore-nodes-btn")
+                                .outline()
+                                .xsmall()
+                                .icon(Icon::new(IconName::RotateCcw))
+                                .label("恢复内置 nodes.dat 源")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    nodes_restore_input.update(cx, |st, cx| {
+                                        st.set_value(default_ed2k_nodes_dat_urls_text(), window, cx);
+                                    });
+                                    this.error_msg = None;
+                                    this.feedback_msg = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("ed2k-save-and-sync-btn")
+                                .primary()
+                                .small()
+                                .disabled(self.syncing_ed2k_sources)
+                                .icon(Icon::new(IconName::RefreshCw))
+                                .label(if self.syncing_ed2k_sources {
+                                    "同步中..."
+                                } else {
+                                    "保存并同步源"
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.apply_and_sync_ed2k_settings(window, cx);
+                                })),
+                        ),
+                ),
+        );
+
+        v_flex()
+            .w_full()
+            .max_w(px(720.))
+            .gap_4()
+            .child(page_header(
+                "eD2k 电驴设置",
+                "配置 eD2k 服务器地址、server.met 源与 Kad nodes.dat 源（均支持每行一条，已预填内置默认数据）",
+                muted,
+            ))
+            .child(servers_card)
+            .child(met_card)
+            .child(nodes_card)
+    }
+
     fn render_proxy_section(&self, cx: &mut Context<Self>) -> Div {
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
@@ -1260,14 +2244,38 @@ impl SettingsPage {
                 .text_xs()
                 .text_color(muted)
                 .child("正在检测本地 FFmpeg 环境...")
+                .into_any_element()
         } else if let Some(path) = &self.ytdlp_env.ffmpeg_path {
-            div()
+            let ver_opt = self.ytdlp_env.ffmpeg_version.as_deref();
+            let ver_label = ver_opt
+                .map(|v| format!("FFmpeg {v}"))
+                .unwrap_or_else(|| "FFmpeg".to_string());
+            let warn_hint = ver_opt.and_then(neojet_core::ytdlp_driver::evaluate_ffmpeg_version_hint);
+            v_flex()
                 .w_full()
                 .min_w_0()
-                .whitespace_normal()
-                .text_xs()
-                .text_color(success)
-                .child(format!("● FFmpeg 已就绪  ({})", path.display()))
+                .gap_1()
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_xs()
+                        .text_color(success)
+                        .child(format!("● {ver_label} 已就绪  ({})", path.display())),
+                )
+                .when_some(warn_hint, |this, hint| {
+                    this.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_xs()
+                            .text_color(warning)
+                            .child(format!("▲ 版本建议：{hint}")),
+                    )
+                })
+                .into_any_element()
         } else {
             div()
                 .w_full()
@@ -1275,7 +2283,8 @@ impl SettingsPage {
                 .whitespace_normal()
                 .text_xs()
                 .text_color(warning)
-                .child("● 未检测到 FFmpeg（配置后可解锁 1080p/4K 音视频自动合并）")
+                .child("● 未检测到 FFmpeg（推荐安装 FFmpeg 7.1+ 或 yt-dlp 官方定制版以解锁 1080p/4K 音视频自动合并）")
+                .into_any_element()
         };
 
         let env_card = section_card(
@@ -1317,6 +2326,87 @@ impl SettingsPage {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.install_official_ytdlp(window, cx);
                         })),
+                ),
+        );
+
+        let advice_item = |label: &'static str, content: &'static str| {
+            div()
+                .w_full()
+                .min_w_0()
+                .whitespace_normal()
+                .text_xs()
+                .text_color(muted)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_start()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cx.theme().foreground)
+                                .child(label),
+                        )
+                        .child(div().flex_1().min_w_0().whitespace_normal().child(content)),
+                )
+        };
+
+        let ffmpeg_advice_card = section_card(
+            "FFmpeg 版本与构建选型建议",
+            "用于配合 yt-dlp 合并高画质分离音视频流及修复 HLS / DASH 分片时间戳",
+            border,
+            card_bg,
+            muted,
+        )
+        .child(
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap_2()
+                .child(advice_item(
+                    "推荐版本：",
+                    "推荐 FFmpeg 7.1（最新稳定版）或 6.1+，最低要求 ≥ 5.1。低于 5.1 的旧版本在处理 Bilibili / YouTube 的 1080p60 / 4K（AV1 / VP9 / Opus）高码率流及 HLS 分片合并时容易出现封装报错或音画不同步。",
+                ))
+                .child(advice_item(
+                    "首选构建包（流媒体优化）：",
+                    "yt-dlp/FFmpeg-Builds 官方定制版，Windows 64 位建议选择 ffmpeg-master-latest-win64-gpl.zip 或 ffmpeg-n7.1-latest-win64-gpl-7.1.zip（内置针对 yt-dlp 分片拼接与时间戳修复补丁，静态单文件开箱即用）。",
+                ))
+                .child(advice_item(
+                    "备选构建包（通用稳定版）：",
+                    "gyan.dev Windows 官方推荐构建，选择 ffmpeg-release-essentials.zip（或 .7z）静态版（Static）即可，无需下载带多个 DLL 的 shared 版本。",
+                ))
+                .child(advice_item(
+                    "部署位置建议：",
+                    "解压压缩包 bin/ 目录下的 ffmpeg.exe（建议将同目录的 ffprobe.exe 一并放入，便于 yt-dlp 精确识别容器/音频元数据），放到 Neojet 程序同目录、应用数据目录 bin/ 下，或在下方手动指定 ffmpeg.exe 路径。",
+                )),
+        )
+        .child(
+            h_flex()
+                .gap_2()
+                .flex_wrap()
+                .items_center()
+                .child(
+                    Button::new("open-ytdlp-ffmpeg-url")
+                        .outline()
+                        .small()
+                        .icon(Icon::new(IconName::ExternalLink))
+                        .label("打开 yt-dlp 定制版 FFmpeg 下载页")
+                        .on_click(|_, _, _| {
+                            let _ =
+                                open::that("https://github.com/yt-dlp/FFmpeg-Builds/releases/latest");
+                        }),
+                )
+                .child(
+                    Button::new("open-gyan-ffmpeg-url")
+                        .outline()
+                        .small()
+                        .icon(Icon::new(IconName::ExternalLink))
+                        .label("打开 gyan.dev 稳定版下载页")
+                        .on_click(|_, _, _| {
+                            let _ = open::that("https://www.gyan.dev/ffmpeg/builds/");
+                        }),
                 ),
         );
 
@@ -1429,6 +2519,7 @@ impl SettingsPage {
                 muted,
             ))
             .child(env_card)
+            .child(ffmpeg_advice_card)
             .child(paths_card)
     }
 
@@ -1488,6 +2579,70 @@ impl SettingsPage {
             muted,
         ));
 
+        let blacklist_count = prefs.browser_blacklist_rules().len();
+        let bl_clear_input = self.browser_blacklist_input.clone();
+
+        let blacklist_card = section_card(
+            "浏览器监听黑名单",
+            "每行填写一条网站规则（支持域名、*.子域名、IP 通配、host:port 或 host/path）；命中的站点下载请求将保留给浏览器原生下载",
+            border,
+            card_bg,
+            muted,
+        )
+        .child(
+            div()
+                .w_full()
+                .child(Textarea::new(&self.browser_blacklist_input).h(px(140.))),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .gap_3()
+                .justify_between()
+                .items_center()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(format!(
+                            "当前生效 {blacklist_count} 条黑名单规则（同时校验下载直链、跳转后地址与来源网页）"
+                        )),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Button::new("browser-bl-clear-btn")
+                                .ghost()
+                                .small()
+                                .label("清空")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    bl_clear_input.update(cx, |st, cx| {
+                                        st.set_value("", window, cx);
+                                    });
+                                    this.error_msg = None;
+                                    this.feedback_msg = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("browser-bl-apply-btn")
+                                .primary()
+                                .small()
+                                .icon(Icon::new(IconName::Check))
+                                .label("应用黑名单")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.apply_browser_blacklist(window, cx);
+                                })),
+                        ),
+                ),
+        );
+
         let host_card = section_card(
             "Native Messaging 宿主注册表绑定",
             "用于浏览器未检测到客户端时自动冷启动 Neojet 并无缝透传 Cookie / Referer",
@@ -1545,6 +2700,7 @@ impl SettingsPage {
                 muted,
             ))
             .child(policy_card)
+            .child(blacklist_card)
             .child(host_card)
     }
 }
@@ -1557,6 +2713,8 @@ impl Render for SettingsPage {
         let content = match active_sec {
             SettingsSection::General => self.render_general_section(cx),
             SettingsSection::Download => self.render_download_section(cx),
+            SettingsSection::BitTorrent => self.render_bt_section(cx),
+            SettingsSection::Ed2k => self.render_ed2k_section(cx),
             SettingsSection::Proxy => self.render_proxy_section(cx),
             SettingsSection::Streaming => self.render_streaming_section(cx),
             SettingsSection::Browser => self.render_browser_section(cx),

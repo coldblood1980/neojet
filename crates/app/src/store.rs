@@ -2,8 +2,9 @@ use crate::bridge::BootstrappedEngine;
 use crate::views::new_task_modal::NewTaskPrefill;
 use chrono::{Local, TimeZone};
 use neojet_core::{
-    AppPreferences, Category, CategoryId, CreateTaskReq, DownloadTask, EngineEvent, EngineHandle,
-    LogLevel, PostCompleteAction, Segment, SegmentStatus, Storage, TaskId, TaskStatus, UiCommand,
+    AppPreferences, Category, CategoryId, CreateTaskReq, DownloadTask, Ed2kSyncReport,
+    EngineEvent, EngineHandle, LogLevel, PostCompleteAction, Segment, SegmentStatus, Storage,
+    TaskId, TaskStatus, UiCommand,
 };
 use neojet_ipc::{BrowserTakeoverSettings, IpcRuntimeMetrics, save_browser_takeover_settings_file};
 use neojet_platform::PlatformController;
@@ -36,6 +37,8 @@ pub enum SettingsSection {
     #[default]
     General,
     Download,
+    BitTorrent,
+    Ed2k,
     Proxy,
     Streaming,
     Browser,
@@ -110,6 +113,70 @@ impl AppStore {
                     .is_ok();
                 if !alive {
                     break;
+                }
+            }
+        })
+        .detach();
+
+        let engine_for_subs = boot.handle.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut first_run = true;
+            loop {
+                let wait_dur = if first_run {
+                    first_run = false;
+                    std::time::Duration::from_secs(5)
+                } else {
+                    std::time::Duration::from_secs(6 * 3600)
+                };
+                cx.background_executor().timer(wait_dur).await;
+
+                let sync_cfg_opt = this
+                    .update(cx, |store, _| {
+                        (
+                            store
+                                .preferences
+                                .bt_tracker_subscriptions
+                                .iter()
+                                .map(|s| s.url.clone())
+                                .collect::<Vec<_>>(),
+                            store.preferences.ed2k_server_met_url_list(),
+                            store.preferences.ed2k_nodes_dat_url_list(),
+                        )
+                    })
+                    .ok();
+                let Some((bt_urls, ed2k_met_urls, ed2k_nodes_urls)) = sync_cfg_opt else {
+                    break;
+                };
+                for url in bt_urls {
+                    let res = engine_for_subs
+                        .fetch_tracker_subscription(url.clone())
+                        .await
+                        .map_err(|e| e.to_string());
+                    let alive = this
+                        .update(cx, |store, cx| {
+                            store.apply_tracker_subscription_result(&url, res);
+                            cx.notify();
+                        })
+                        .is_ok();
+                    if !alive {
+                        return;
+                    }
+                }
+                if !ed2k_met_urls.is_empty() || !ed2k_nodes_urls.is_empty() {
+                    if let Ok(report) = engine_for_subs
+                        .sync_ed2k_sources(ed2k_met_urls, ed2k_nodes_urls)
+                        .await
+                    {
+                        let alive = this
+                            .update(cx, |store, cx| {
+                                store.apply_ed2k_sync_report(report);
+                                cx.notify();
+                            })
+                            .is_ok();
+                        if !alive {
+                            return;
+                        }
+                    }
                 }
             }
         })
@@ -438,9 +505,62 @@ impl AppStore {
             enabled: self.preferences.browser_intercept_enabled,
             auto_start: self.preferences.browser_silent_download,
             min_size_mb: self.preferences.browser_min_size_mb,
+            blacklist: self.preferences.browser_blacklist_rules(),
         };
-        self.ipc_metrics.update_browser_settings(cfg);
+        self.ipc_metrics.update_browser_settings(cfg.clone());
         save_browser_takeover_settings_file(&self.app_data_dir, &cfg);
+    }
+
+    pub fn sync_bt_trackers_to_engine(&self) {
+        let _ = self
+            .engine
+            .send(UiCommand::UpdateBtTrackers(self.preferences.effective_bt_trackers()));
+    }
+
+    pub fn sync_ed2k_config_to_engine(&self) {
+        let _ = self
+            .engine
+            .send(UiCommand::UpdateEd2kConfig(self.preferences.build_ed2k_runtime_config()));
+    }
+
+    pub fn apply_ed2k_sync_report(&mut self, report: Ed2kSyncReport) {
+        if !report.met_servers.is_empty() || self.preferences.ed2k_server_met_url_list().is_empty() {
+            self.preferences.ed2k_cached_met_servers = report.met_servers;
+        }
+        if !report.kad_nodes.is_empty() || self.preferences.ed2k_nodes_dat_url_list().is_empty() {
+            self.preferences.ed2k_cached_kad_nodes = report.kad_nodes;
+        }
+        self.preferences.ed2k_last_sync_at = Some(chrono::Utc::now().timestamp_millis());
+        let _ = self.storage.save_preferences(&self.preferences);
+        self.sync_ed2k_config_to_engine();
+    }
+
+    pub fn apply_tracker_subscription_result(
+        &mut self,
+        url: &str,
+        result: Result<Vec<String>, String>,
+    ) {
+        let Some(sub) = self
+            .preferences
+            .bt_tracker_subscriptions
+            .iter_mut()
+            .find(|s| s.url == url)
+        else {
+            return;
+        };
+
+        match result {
+            Ok(trackers) => {
+                sub.cached_trackers = trackers;
+                sub.last_updated_at = Some(chrono::Utc::now().timestamp_millis());
+                sub.last_error = None;
+            }
+            Err(err) => {
+                sub.last_error = Some(err);
+            }
+        }
+        let _ = self.storage.save_preferences(&self.preferences);
+        self.sync_bt_trackers_to_engine();
     }
 
     pub fn update_preferences(&mut self, prefs: AppPreferences) {
@@ -467,6 +587,12 @@ impl AppStore {
             ytdlp_path: prefs.ytdlp_path.clone(),
             ffmpeg_path: prefs.ffmpeg_path.clone(),
         });
+        let _ = self
+            .engine
+            .send(UiCommand::UpdateBtTrackers(prefs.effective_bt_trackers()));
+        let _ = self
+            .engine
+            .send(UiCommand::UpdateEd2kConfig(prefs.build_ed2k_runtime_config()));
         self.preferences = prefs;
         self.save_browser_takeover_prefs();
     }

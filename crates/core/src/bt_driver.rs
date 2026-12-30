@@ -1,8 +1,13 @@
 use crate::error::{CoreError, CoreResult};
 use crate::http_driver::tokio_util_cancel::CancelToken;
-use crate::model::{DownloadTask, Segment, SegmentStatus, TaskId};
+use crate::model::{
+    DownloadTask, Segment, SegmentStatus, TaskId, MAX_EXTRA_BT_TRACKERS,
+    parse_subscription_trackers_body, validate_single_tracker_url,
+    validate_tracker_subscription_url,
+};
 use crate::protocol::{EngineEvent, LogLevel};
 use chrono::Utc;
+use futures_util::StreamExt;
 use librqbit::api::TorrentIdOrHash;
 use librqbit::dht::DhtPersistenceConfig;
 use librqbit::{
@@ -10,6 +15,7 @@ use librqbit::{
     ListenerOptions, ManagedTorrent, Session, SessionOptions, TorrentStatsState,
 };
 use percent_encoding::percent_decode_str;
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -18,6 +24,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::OnceCell;
 
 const MAX_BT_DISPLAY_BUCKETS: usize = 240;
+const MAX_TRACKER_SUB_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default)]
 pub struct BtLiveSnapshot {
@@ -70,6 +77,7 @@ pub struct BtSessionManager {
     session_dir: PathBuf,
     disable_dht: bool,
     socks_proxy_url: Arc<Mutex<Option<String>>>,
+    extra_trackers: Arc<Mutex<Vec<String>>>,
 }
 
 impl BtSessionManager {
@@ -79,6 +87,7 @@ impl BtSessionManager {
             session_dir,
             disable_dht,
             socks_proxy_url: Arc::new(Mutex::new(socks_proxy_url)),
+            extra_trackers: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -86,6 +95,19 @@ impl BtSessionManager {
         if let Ok(mut guard) = self.socks_proxy_url.lock() {
             *guard = socks_proxy_url;
         }
+    }
+
+    pub fn set_extra_trackers(&self, trackers: Vec<String>) {
+        if let Ok(mut guard) = self.extra_trackers.lock() {
+            *guard = trackers;
+        }
+    }
+
+    pub fn extra_trackers(&self) -> Vec<String> {
+        self.extra_trackers
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     pub async fn get_or_init(&self) -> CoreResult<Arc<Session>> {
@@ -136,7 +158,7 @@ impl BtSessionManager {
                     }),
                     disable_local_service_discovery: disable_dht,
                     ipv4_only: disable_dht,
-                    client_name_and_version: Some("Neojet 0.2.0".into()),
+                    client_name_and_version: Some(concat!("Neojet ", env!("CARGO_PKG_VERSION")).into()),
                     ..Default::default()
                 };
 
@@ -166,7 +188,7 @@ impl BtSessionManager {
                                 peer_opts: None,
                             }),
                             ipv4_only: true,
-                            client_name_and_version: Some("Neojet 0.2.0".into()),
+                            client_name_and_version: Some(concat!("Neojet ", env!("CARGO_PKG_VERSION")).into()),
                             ..Default::default()
                         };
                         Session::new_with_opts(dir, fallback_opts)
@@ -281,21 +303,126 @@ fn strip_file_uri_prefix(raw: &str) -> String {
     trimmed.trim_matches('"').to_string()
 }
 
-fn build_add_torrent_source(raw_target: &str) -> CoreResult<AddTorrent<'static>> {
+/// 合并单任务附加 Tracker（`mirror_urls`）与全局订阅/自定义 Tracker，校验并去重
+pub fn merge_task_and_global_trackers(
+    task_mirrors: &[String],
+    global_trackers: &[String],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in task_mirrors.iter().chain(global_trackers.iter()) {
+        if let Ok(valid) = validate_single_tracker_url(raw) {
+            if seen.insert(valid.clone()) {
+                out.push(valid);
+                if out.len() >= MAX_EXTRA_BT_TRACKERS {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 将额外 Tracker 作为 `&tr=` 参数注入磁力链接（弥补 `librqbit` 9.x 在 Magnet 分支忽略 `AddTorrentOptions::trackers` 的限制）
+pub fn augment_magnet_with_trackers(magnet_uri: &str, extra_trackers: &[String]) -> String {
+    if extra_trackers.is_empty() {
+        return magnet_uri.to_string();
+    }
+    let mut existing = HashSet::new();
+    if let Ok(parsed) = url::Url::parse(magnet_uri) {
+        for (k, v) in parsed.query_pairs() {
+            if k.eq_ignore_ascii_case("tr") {
+                existing.insert(v.trim().to_string());
+            }
+        }
+    }
+
+    let mut out = magnet_uri.to_string();
+    let mut has_query = out.contains('?');
+    for raw in extra_trackers {
+        let tr = raw.trim();
+        if tr.is_empty() || !existing.insert(tr.to_string()) {
+            continue;
+        }
+        let encoded: String = url::form_urlencoded::byte_serialize(tr.as_bytes()).collect();
+        out.push(if has_query { '&' } else { '?' });
+        has_query = true;
+        out.push_str("tr=");
+        out.push_str(&encoded);
+    }
+    out
+}
+
+/// 拉取并解析远程 Tracker 订阅列表（遵循全局 HTTP 客户端与代理设置，限制最大响应 2 MB）
+pub async fn fetch_tracker_subscription_list(
+    client: &reqwest::Client,
+    sub_url: &str,
+) -> CoreResult<Vec<String>> {
+    let clean_url = validate_tracker_subscription_url(sub_url).map_err(CoreError::BitTorrent)?;
+    let resp = client
+        .get(&clean_url)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| CoreError::BitTorrent(format!("拉取订阅失败: {e}")))?;
+
+    if !resp.status().is_success() {
+        return Err(CoreError::BitTorrent(format!(
+            "订阅服务器返回 HTTP {}",
+            resp.status()
+        )));
+    }
+
+    let mut bytes = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res
+            .map_err(|e| CoreError::BitTorrent(format!("读取订阅响应内容失败: {e}")))?;
+        if bytes.len().saturating_add(chunk.len()) > MAX_TRACKER_SUB_BYTES {
+            return Err(CoreError::BitTorrent(
+                "订阅响应体积超过 2 MB 上限，请检查是否为纯文本 Tracker 列表".into(),
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+
+    let body_text = String::from_utf8_lossy(&bytes);
+    let trackers = parse_subscription_trackers_body(&body_text);
+    if trackers.is_empty() {
+        let lower = body_text.to_ascii_lowercase();
+        if lower.contains("<html") || lower.contains("<!doctype html") {
+            return Err(CoreError::BitTorrent(
+                "订阅地址返回了 HTML 网页而非纯文本列表，请使用 raw 纯文本直链".into(),
+            ));
+        }
+        return Err(CoreError::BitTorrent(
+            "未从该订阅地址解析到任何有效的 http(s)/udp Tracker".into(),
+        ));
+    }
+
+    Ok(trackers)
+}
+
+fn build_add_torrent_source(
+    raw_target: &str,
+    extra_trackers: &[String],
+) -> CoreResult<AddTorrent<'static>> {
     let trimmed = raw_target.trim();
     let lower = trimmed.to_ascii_lowercase();
 
-    if lower.starts_with("magnet:")
-        || lower.starts_with("http://")
-        || lower.starts_with("https://")
-    {
+    if lower.starts_with("magnet:") {
+        let augmented = augment_magnet_with_trackers(trimmed, extra_trackers);
+        return Ok(AddTorrent::from_url(augmented));
+    }
+
+    if lower.starts_with("http://") || lower.starts_with("https://") {
         return Ok(AddTorrent::from_url(trimmed.to_string()));
     }
 
     if trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Ok(AddTorrent::from_url(format!(
-            "magnet:?xt=urn:btih:{trimmed}"
-        )));
+        let base = format!("magnet:?xt=urn:btih:{trimmed}");
+        let augmented = augment_magnet_with_trackers(&base, extra_trackers);
+        return Ok(AddTorrent::from_url(augmented));
     }
 
     let path_str = strip_file_uri_prefix(trimmed);
@@ -399,7 +526,10 @@ where
     let session = bt_mgr.get_or_init().await?;
     let api = Api::new(Arc::clone(&session), None);
 
-    let add_src = build_add_torrent_source(&task.url)?;
+    let global_trackers = bt_mgr.extra_trackers();
+    let merged_trackers = merge_task_and_global_trackers(&task.mirror_urls, &global_trackers);
+
+    let add_src = build_add_torrent_source(&task.url, &merged_trackers)?;
     let initial_peers = extract_initial_peers(&task.url, &task.mirror_urls);
 
     emit_worker_log(
@@ -414,17 +544,18 @@ where
         },
     );
 
-    let custom_trackers: Vec<String> = task
-        .mirror_urls
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| {
-            s.starts_with("http://")
-                || s.starts_with("https://")
-                || s.starts_with("udp://")
-        })
-        .map(ToOwned::to_owned)
-        .collect();
+    if !merged_trackers.is_empty() {
+        emit_worker_log(
+            &event_tx,
+            task.id,
+            0,
+            LogLevel::Info,
+            format!(
+                "已启用 {} 条加速 Tracker（订阅与自定义源），正在并发连接寻址...",
+                merged_trackers.len()
+            ),
+        );
+    }
 
     let add_opts = AddTorrentOptions {
         paused: false,
@@ -435,11 +566,7 @@ where
         } else {
             Some(initial_peers)
         },
-        trackers: if custom_trackers.is_empty() {
-            None
-        } else {
-            Some(custom_trackers)
-        },
+        trackers: (!merged_trackers.is_empty()).then_some(merged_trackers),
         ..Default::default()
     };
 
@@ -652,5 +779,30 @@ mod tests {
         assert_eq!(peers.len(), 2);
         assert_eq!(peers[0], "127.0.0.1:51413".parse().unwrap());
         assert_eq!(peers[1], "127.0.0.1:51414".parse().unwrap());
+    }
+
+    #[test]
+    fn test_augment_magnet_with_trackers_dedups_and_roundtrips() {
+        let base = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=udp%3A%2F%2Fexist.example.com%3A1337%2Fannounce";
+        let extra = vec![
+            "udp://exist.example.com:1337/announce".to_string(),
+            "https://new.example.com:443/announce?k=1".to_string(),
+            "http://127.0.0.1:8080/announce".to_string(),
+        ];
+        let augmented = augment_magnet_with_trackers(base, &extra);
+        let parsed = url::Url::parse(&augmented).expect("valid augmented magnet");
+        let trs: Vec<String> = parsed
+            .query_pairs()
+            .filter(|(k, _)| k == "tr")
+            .map(|(_, v)| v.into_owned())
+            .collect();
+        assert_eq!(
+            trs,
+            vec![
+                "udp://exist.example.com:1337/announce",
+                "https://new.example.com:443/announce?k=1",
+                "http://127.0.0.1:8080/announce",
+            ]
+        );
     }
 }

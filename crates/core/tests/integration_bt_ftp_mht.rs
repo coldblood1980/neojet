@@ -591,3 +591,227 @@ async fn test_bittorrent_local_p2p_torrent_and_magnet_download() {
     let _ = engine.send(UiCommand::Shutdown);
     seeder.stop().await;
 }
+
+/// 启动本地 Mock HTTP BitTorrent Tracker（返回 compact IPv4 Peer 列表）
+async fn spawn_mock_bt_tracker(peer_addr: SocketAddr) -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock bt tracker");
+    let addr = listener.local_addr().expect("tracker local addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let counter = Arc::clone(&hits_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("/announce") && req.contains("info_hash=") {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+                let ip = match peer_addr.ip() {
+                    std::net::IpAddr::V4(v4) => v4.octets(),
+                    std::net::IpAddr::V6(_) => [127, 0, 0, 1],
+                };
+                let port = peer_addr.port().to_be_bytes();
+                let mut body = Vec::new();
+                body.extend_from_slice(b"d8:intervali60e5:peers6:");
+                body.extend_from_slice(&ip);
+                body.extend_from_slice(&port);
+                body.push(b'e');
+
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+            });
+        }
+    });
+
+    (addr, hits)
+}
+
+/// 启动本地 Mock Tracker 订阅 HTTP 服务
+async fn spawn_mock_tracker_subscription(body_text: String) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock tracker sub");
+    let addr = listener.local_addr().expect("sub local addr");
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let body = body_text.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    addr
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_bt_tracker_subscription_and_custom_trackers_accelerate_torrent_and_magnet() {
+    let (payload, sha256_hex) = make_payload(1024 * 1024); // 1 MB
+    let temp_dir = TempDir::new().expect("temp dir");
+
+    let seeder_dir = temp_dir.path().join("seeder");
+    std::fs::create_dir_all(&seeder_dir).expect("create seeder dir");
+    let seed_file = seeder_dir.join("tracker_accel.bin");
+    std::fs::write(&seed_file, payload.as_slice()).expect("write seed file");
+
+    let seeder_opts = SessionOptions {
+        dht: None,
+        persistence: None,
+        fastresume: false,
+        disable_trackers: true,
+        disable_local_service_discovery: true,
+        ipv4_only: true,
+        listen: Some(ListenerOptions {
+            mode: ListenerMode::TcpOnly,
+            listen_addr: ([127, 0, 0, 1], 0).into(),
+            enable_upnp_port_forwarding: false,
+            ipv4_only: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let seeder = Session::new_with_opts(seeder_dir.clone(), seeder_opts)
+        .await
+        .expect("start seeder session");
+    let seeder_addr = seeder.listen_addr().expect("seeder listen addr");
+
+    let (created_meta, seed_handle) = seeder
+        .create_and_serve_torrent(
+            &seed_file,
+            CreateTorrentOptions {
+                name: Some("tracker_accel.bin"),
+                trackers: Vec::new(), // 种子内故意不带任何 Tracker
+                piece_length: Some(64 * 1024),
+            },
+        )
+        .await
+        .expect("create trackerless torrent");
+    seed_handle
+        .wait_until_initialized()
+        .await
+        .expect("seeder initialized");
+
+    let info_hash = seed_handle.info_hash().as_string();
+    let torrent_path = temp_dir.path().join("trackerless.torrent");
+    std::fs::write(&torrent_path, created_meta.as_bytes().expect("torrent bytes"))
+        .expect("write .torrent");
+
+    let (tracker_addr, announce_hits) = spawn_mock_bt_tracker(seeder_addr).await;
+    let tracker_url = format!("http://{tracker_addr}/announce");
+    let sub_body = format!("# mock trackerslist\n\n{tracker_url}\n");
+    let sub_addr = spawn_mock_tracker_subscription(sub_body).await;
+    let sub_url = format!("http://{sub_addr}/best.txt");
+
+    let storage = Storage::open(temp_dir.path().join("bt_tracker_test.db")).expect("open db");
+    let dl_torrent_dir = temp_dir.path().join("dl_torrent");
+    let dl_magnet_dir = temp_dir.path().join("dl_magnet");
+
+    let (engine, mut events) = DownloadManager::spawn(
+        storage,
+        ManagerConfig {
+            max_concurrent_tasks: 2,
+            default_save_dir: Some(dl_torrent_dir.clone()),
+            bt_session_dir: Some(temp_dir.path().join("bt_session")),
+            disable_bt_dht: true,
+            ..Default::default()
+        },
+    )
+    .expect("spawn manager");
+
+    // 1. 拉取订阅列表并动态下发至 BT 引擎
+    let fetched = engine
+        .fetch_tracker_subscription(sub_url)
+        .await
+        .expect("fetch tracker subscription");
+    assert_eq!(fetched, vec![tracker_url]);
+    engine
+        .send(UiCommand::UpdateBtTrackers(fetched))
+        .expect("update bt trackers");
+
+    // 2. 下载无内置 Tracker、无 x.pe、无 DHT 的本地 .torrent 种子
+    let mut req_torrent = CreateTaskReq::new(torrent_path.to_string_lossy().into_owned());
+    req_torrent.save_dir = Some(dl_torrent_dir);
+    req_torrent.expected_checksum = Some((ChecksumAlgo::Sha256, sha256_hex.clone()));
+    let task_t = engine.create_task(req_torrent).await.expect("create torrent");
+
+    let mut done_torrent = None;
+    while let Some(ev) = events.recv().await {
+        if let EngineEvent::TaskUpdated(t) = ev {
+            if t.id == task_t.id && matches!(t.status, TaskStatus::Completed | TaskStatus::Failed)
+            {
+                done_torrent = Some(t);
+                break;
+            }
+        }
+    }
+    let completed_t = done_torrent.expect("torrent done");
+    assert_eq!(
+        completed_t.status,
+        TaskStatus::Completed,
+        "无内置 Tracker 的 .torrent 应通过全局订阅 Tracker 完成下载，错误: {:?}",
+        completed_t.error_message
+    );
+    assert_eq!(
+        std::fs::read(completed_t.target_path()).expect("read torrent file"),
+        *payload
+    );
+
+    // 3. 下载裸 magnet:?xt=urn:btih:...（无 tr=、无 x.pe=、无 DHT）
+    let bare_magnet = format!("magnet:?xt=urn:btih:{info_hash}");
+    let mut req_magnet = CreateTaskReq::new(bare_magnet);
+    req_magnet.save_dir = Some(dl_magnet_dir);
+    req_magnet.expected_checksum = Some((ChecksumAlgo::Sha256, sha256_hex));
+    let task_m = engine.create_task(req_magnet).await.expect("create magnet");
+
+    let mut done_magnet = None;
+    while let Some(ev) = events.recv().await {
+        if let EngineEvent::TaskUpdated(t) = ev {
+            if t.id == task_m.id && matches!(t.status, TaskStatus::Completed | TaskStatus::Failed)
+            {
+                done_magnet = Some(t);
+                break;
+            }
+        }
+    }
+    let completed_m = done_magnet.expect("magnet done");
+    assert_eq!(
+        completed_m.status,
+        TaskStatus::Completed,
+        "裸 Magnet 链接应通过全局注入 Tracker 完成下载，错误: {:?}",
+        completed_m.error_message
+    );
+    assert_eq!(
+        std::fs::read(completed_m.target_path()).expect("read magnet file"),
+        *payload
+    );
+
+    assert!(
+        announce_hits.load(Ordering::Relaxed) >= 2,
+        "Mock Tracker 应至少被 .torrent 与 Magnet 各自 announce 一次，实际: {}",
+        announce_hits.load(Ordering::Relaxed)
+    );
+
+    let _ = engine.send(UiCommand::Shutdown);
+    seeder.stop().await;
+}

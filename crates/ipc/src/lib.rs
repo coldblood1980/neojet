@@ -36,7 +36,7 @@ fn default_true() -> bool {
 }
 
 /// 由桌面端全局设置统一维护、同步给浏览器扩展的接管策略
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowserTakeoverSettings {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -44,6 +44,8 @@ pub struct BrowserTakeoverSettings {
     pub auto_start: bool,
     #[serde(default)]
     pub min_size_mb: u32,
+    #[serde(default)]
+    pub blacklist: Vec<String>,
 }
 
 impl Default for BrowserTakeoverSettings {
@@ -52,6 +54,7 @@ impl Default for BrowserTakeoverSettings {
             enabled: true,
             auto_start: false,
             min_size_mb: 0,
+            blacklist: Vec::new(),
         }
     }
 }
@@ -162,6 +165,7 @@ pub struct IpcRuntimeMetrics {
     pub browser_enabled: AtomicBool,
     pub browser_auto_start: AtomicBool,
     pub browser_min_size_mb: AtomicU32,
+    pub browser_blacklist: std::sync::RwLock<Vec<String>>,
 }
 
 impl Default for IpcRuntimeMetrics {
@@ -172,6 +176,7 @@ impl Default for IpcRuntimeMetrics {
             browser_enabled: AtomicBool::new(true),
             browser_auto_start: AtomicBool::new(false),
             browser_min_size_mb: AtomicU32::new(0),
+            browser_blacklist: std::sync::RwLock::new(Vec::new()),
         }
     }
 }
@@ -193,13 +198,22 @@ impl IpcRuntimeMetrics {
             .store(s.auto_start, Ordering::Relaxed);
         self.browser_min_size_mb
             .store(s.min_size_mb, Ordering::Relaxed);
+        if let Ok(mut guard) = self.browser_blacklist.write() {
+            *guard = s.blacklist;
+        }
     }
 
     pub fn browser_settings(&self) -> BrowserTakeoverSettings {
+        let blacklist = self
+            .browser_blacklist
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         BrowserTakeoverSettings {
             enabled: self.browser_enabled.load(Ordering::Relaxed),
             auto_start: self.browser_auto_start.load(Ordering::Relaxed),
             min_size_mb: self.browser_min_size_mb.load(Ordering::Relaxed),
+            blacklist,
         }
     }
 }
@@ -718,6 +732,7 @@ mod tests {
             enabled: true,
             auto_start: true,
             min_size_mb: 15,
+            blacklist: vec!["example.com".into(), "*.internal.local".into()],
         });
 
         let srv = spawn_ipc_server(0, tx, metrics).await.expect("bind ipc");
@@ -735,6 +750,7 @@ mod tests {
         assert!(status_resp.contains(r#""active_tasks":2"#));
         assert!(status_resp.contains(r#""auto_start":true"#));
         assert!(status_resp.contains(r#""min_size_mb":15"#));
+        assert!(status_resp.contains(r#""blacklist":["example.com","*.internal.local"]"#));
 
         // 2. 验证恶意普通网页跨域请求被 403 拦截（防 CSRF）
         let csrf_body = r#"{"url":"https://evil.example.com/malware.exe"}"#;

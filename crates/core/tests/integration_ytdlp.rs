@@ -43,12 +43,21 @@ exit /b 0
 }
 
 #[cfg(windows)]
+fn create_mock_ffmpeg_cmd(dir: &std::path::Path) -> PathBuf {
+    let script_path = dir.join("mock-ffmpeg.cmd");
+    let script = "@echo off\nif not \"%~1\"==\"-version\" exit /b 0\necho ffmpeg version 7.1-full_build-www.gyan.dev Copyright (c) 2000-2024 the FFmpeg developers\nexit /b 0\n";
+    std::fs::write(&script_path, script).expect("write mock ffmpeg cmd");
+    script_path
+}
+
+#[cfg(windows)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_ytdlp_env_extract_and_download_lifecycle() {
     let temp = TempDir::new().expect("temp dir");
     let save_dir = temp.path().join("downloads");
     let expected_out = save_dir.join("mock_output.mp4");
     let mock_bin = create_mock_ytdlp_cmd(temp.path(), &expected_out);
+    let mock_ffmpeg = create_mock_ffmpeg_cmd(temp.path());
     let storage = Storage::open(temp.path().join("ytdlp.db")).expect("open db");
 
     let (engine, mut events) = DownloadManager::spawn(
@@ -57,6 +66,7 @@ async fn test_ytdlp_env_extract_and_download_lifecycle() {
             max_concurrent_tasks: 2,
             default_save_dir: Some(save_dir.clone()),
             ytdlp_path: Some(mock_bin),
+            ffmpeg_path: Some(mock_ffmpeg),
             app_data_dir: Some(temp.path().to_path_buf()),
             disable_bt_dht: true,
             ..Default::default()
@@ -68,6 +78,11 @@ async fn test_ytdlp_env_extract_and_download_lifecycle() {
     let env = engine.check_ytdlp_status().await.expect("check ytdlp env");
     assert!(env.ytdlp_path.is_some());
     assert_eq!(env.ytdlp_version.as_deref(), Some("2026.12.01"));
+    assert!(env.ffmpeg_path.is_some());
+    assert_eq!(
+        env.ffmpeg_version.as_deref(),
+        Some("7.1-full_build-www.gyan.dev")
+    );
 
     // 2. 网页解析
     let info = engine

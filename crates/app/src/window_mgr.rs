@@ -136,9 +136,10 @@ pub fn show_main_and_open_new_task(
     prefill: NewTaskPrefill,
     cx: &mut App,
 ) {
-    store.update(cx, |s, _| {
+    store.update(cx, |s, cx| {
         s.show_settings_page = false;
         s.pending_prefill = Some(prefill);
+        cx.notify();
     });
     ensure_main_window_visible(store, cx);
 }
@@ -149,9 +150,10 @@ pub fn show_main_and_open_ytdlp(
     prefill: NewTaskPrefill,
     cx: &mut App,
 ) {
-    store.update(cx, |s, _| {
+    store.update(cx, |s, cx| {
         s.show_settings_page = false;
         s.pending_ytdlp_prefill = Some(prefill);
+        cx.notify();
     });
     ensure_main_window_visible(store, cx);
 }

@@ -7,7 +7,8 @@ const DEFAULT_SETTINGS = {
   enabled: true,
   autoStart: false,
   minSizeMb: 0,
-  schemaVersion: 4
+  blacklist: [],
+  schemaVersion: 5
 };
 
 const ALWAYS_INTERCEPT_EXTS = [
@@ -42,13 +43,21 @@ function flashBadge(text, bgColor) {
   } catch (_) {}
 }
 
+function normalizeBlacklist(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((x) => (typeof x === "string" ? x.trim().toLowerCase() : ""))
+    .filter((x) => x && !x.startsWith("#"));
+}
+
 function applyRemoteBrowserSettings(bs) {
   if (!bs || typeof bs !== "object") return;
   const next = {
     enabled: bs.enabled !== undefined ? Boolean(bs.enabled) : true,
     autoStart: Boolean(bs.auto_start),
     minSizeMb: Math.max(0, Number(bs.min_size_mb || 0)),
-    schemaVersion: 4
+    blacklist: normalizeBlacklist(bs.blacklist),
+    schemaVersion: 5
   };
   cachedSettings = next;
   chrome.storage.local.set(next).catch(() => {});
@@ -57,18 +66,23 @@ function applyRemoteBrowserSettings(bs) {
 async function loadSettings() {
   try {
     const stored = await chrome.storage.local.get(DEFAULT_SETTINGS);
-    if (!stored.schemaVersion || stored.schemaVersion < 4) {
+    if (!stored.schemaVersion || stored.schemaVersion < 5) {
       const migrated = {
         ...DEFAULT_SETTINGS,
         enabled: stored.enabled !== undefined ? Boolean(stored.enabled) : true,
         autoStart: Boolean(stored.autoStart),
         minSizeMb: Math.max(0, Number(stored.minSizeMb || 0)),
-        schemaVersion: 4
+        blacklist: normalizeBlacklist(stored.blacklist),
+        schemaVersion: 5
       };
       await chrome.storage.local.set(migrated);
       cachedSettings = migrated;
     } else {
-      cachedSettings = { ...DEFAULT_SETTINGS, ...stored };
+      cachedSettings = {
+        ...DEFAULT_SETTINGS,
+        ...stored,
+        blacklist: normalizeBlacklist(stored.blacklist)
+      };
     }
   } catch (_) {}
 }
@@ -188,7 +202,14 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
 
   (async () => {
     try {
+      await queryHostStatus().catch(() => {});
       const referer = await resolveReferer(item.referrer);
+      if (!cachedSettings.enabled || !shouldInterceptItem(item, targetUrl, referer)) {
+        try {
+          suggest();
+        } catch (_) {}
+        return;
+      }
       const baseName = extractBaseName(item.filename);
       const accepted = await dispatchToNeojet({
         url: targetUrl,
@@ -248,7 +269,12 @@ chrome.downloads.onCreated.addListener((item) => {
       chrome.downloads.pause(latest.id, () => void chrome.runtime.lastError);
 
       (async () => {
+        await queryHostStatus().catch(() => {});
         const referer = await resolveReferer(latest.referrer);
+        if (!cachedSettings.enabled || !shouldInterceptItem(latest, targetUrl, referer)) {
+          chrome.downloads.resume(latest.id, () => void chrome.runtime.lastError);
+          return;
+        }
         const baseName = extractBaseName(latest.filename);
         const accepted = await dispatchToNeojet({
           url: targetUrl,
@@ -272,7 +298,110 @@ chrome.downloads.onCreated.addListener((item) => {
   }, 350);
 });
 
-function shouldInterceptItem(item, targetUrl) {
+function wildcardGlobMatch(pattern, text) {
+  let pi = 0;
+  let ti = 0;
+  let starIdx = -1;
+  let matchIdx = 0;
+
+  while (ti < text.length) {
+    if (pi < pattern.length && (pattern[pi] === "?" || pattern[pi] === text[ti])) {
+      pi++;
+      ti++;
+    } else if (pi < pattern.length && pattern[pi] === "*") {
+      starIdx = pi;
+      matchIdx = ti;
+      pi++;
+    } else if (starIdx !== -1) {
+      pi = starIdx + 1;
+      matchIdx++;
+      ti = matchIdx;
+    } else {
+      return false;
+    }
+  }
+
+  while (pi < pattern.length && pattern[pi] === "*") {
+    pi++;
+  }
+  return pi === pattern.length;
+}
+
+function matchesBlacklistHost(ruleHost, urlHost, urlHostPort) {
+  const r = ruleHost.trim().toLowerCase();
+  if (!r) return false;
+  const hasPort =
+    (r.includes(":") && !r.startsWith("[")) ||
+    (r.startsWith("[") && r.includes("]:"));
+  const target = hasPort ? urlHostPort : urlHost;
+
+  if (r.includes("*") || r.includes("?")) {
+    if (r.startsWith("*.")) {
+      const base = r.slice(2);
+      if (urlHost === base) return true;
+    }
+    return wildcardGlobMatch(r, target);
+  }
+  if (r.startsWith(".")) {
+    const base = r.slice(1);
+    return urlHost === base || urlHost.endsWith(`.${base}`);
+  }
+  return target === r || (!hasPort && urlHost.endsWith(`.${r}`));
+}
+
+function isUrlMatchedByBlacklistRule(rawUrl, rawRule) {
+  if (!rawUrl || typeof rawUrl !== "string") return false;
+  const trimmedRule = (rawRule || "").trim().toLowerCase();
+  if (!trimmedRule || trimmedRule.startsWith("#")) return false;
+
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch (_) {
+    return false;
+  }
+
+  const host = (parsed.hostname || "").toLowerCase();
+  if (!host) return false;
+  const hostPort = parsed.port ? `${host}:${parsed.port}` : host;
+  const path = (parsed.pathname || "/").toLowerCase();
+
+  const normalizedRule = trimmedRule.replace(/^(https?|ftps?):\/\//, "").split(/[?#]/)[0];
+  const slashIdx = normalizedRule.indexOf("/");
+  const ruleHost = slashIdx >= 0 ? normalizedRule.slice(0, slashIdx) : normalizedRule;
+  const rulePath = slashIdx >= 0 ? normalizedRule.slice(slashIdx) : "";
+
+  if (!matchesBlacklistHost(ruleHost, host, hostPort)) {
+    return false;
+  }
+  if (!rulePath || rulePath === "/") {
+    return true;
+  }
+  if (rulePath.includes("*") || rulePath.includes("?")) {
+    return wildcardGlobMatch(rulePath, path);
+  }
+  return path.startsWith(rulePath);
+}
+
+function isDownloadBlacklisted(candidateUrls, blacklist) {
+  if (!Array.isArray(blacklist) || blacklist.length === 0) return false;
+  for (const rawUrl of candidateUrls) {
+    if (!rawUrl) continue;
+    for (const rule of blacklist) {
+      if (isUrlMatchedByBlacklistRule(rawUrl, rule)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function shouldInterceptItem(item, targetUrl, extraReferer = "") {
+  const candidates = [targetUrl, item.url, item.finalUrl, item.referrer, extraReferer];
+  if (isDownloadBlacklisted(candidates, cachedSettings.blacklist)) {
+    return false;
+  }
+
   const minBytes = Math.max(0, Number(cachedSettings.minSizeMb || 0)) * 1024 * 1024;
   if (minBytes <= 0) return true;
 
@@ -384,7 +513,7 @@ async function queryHostStatus() {
         nativeReady: true,
         active_tasks: res.active_tasks || 0,
         global_speed_bps: res.global_speed_bps || 0,
-        version: res.version || "0.1.0",
+        version: res.version || "0.3.0",
         browser_settings: { ...cachedSettings }
       };
     }
@@ -408,7 +537,7 @@ async function queryHostStatus() {
         nativeReady: false,
         active_tasks: data.active_tasks || 0,
         global_speed_bps: data.global_speed_bps || 0,
-        version: data.version || "0.1.0",
+        version: data.version || "0.3.0",
         browser_settings: { ...cachedSettings }
       };
     }

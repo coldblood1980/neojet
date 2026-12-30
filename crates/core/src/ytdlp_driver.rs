@@ -212,6 +212,89 @@ async fn query_tool_version(bin_path: &Path) -> Option<String> {
     text.lines().next().map(|l| l.trim().to_string()).filter(|s| !s.is_empty())
 }
 
+/// 解析 `ffmpeg -version` 首行输出，返回 `(版本标识, 可选的 (major, minor))`
+/// - `ffmpeg version 7.1-full_build-www.gyan.dev Copyright ...` -> `("7.1-full_build-www.gyan.dev", Some((7, 1)))`
+/// - `ffmpeg version n7.1-latest-win64-gpl-7.1 ...` -> `("n7.1-latest-win64-gpl-7.1", Some((7, 1)))`
+/// - `ffmpeg version N-118015-gabcdef ...` -> `("N-118015-gabcdef", None)` (git master 构建)
+pub fn parse_ffmpeg_version_line(output: &str) -> Option<(String, Option<(u32, u32)>)> {
+    let first_line = output.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let after_prefix = if let Some(idx) = first_line.to_ascii_lowercase().find("ffmpeg version ") {
+        &first_line[idx + "ffmpeg version ".len()..]
+    } else {
+        first_line
+    };
+    let token = after_prefix
+        .split_whitespace()
+        .next()
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("copyright"))?
+        .to_string();
+
+    let maj_min = parse_ffmpeg_semver_prefix(&token);
+    Some((token, maj_min))
+}
+
+fn parse_ffmpeg_semver_prefix(token: &str) -> Option<(u32, u32)> {
+    // 排除 git master 快照（如 `N-118015-g...`）
+    if token.starts_with("N-") {
+        return None;
+    }
+    let stripped = token
+        .strip_prefix('n')
+        .or_else(|| token.strip_prefix('v'))
+        .unwrap_or(token);
+    let numeric_part: String = stripped
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let mut parts = numeric_part.split('.').filter(|s| !s.is_empty());
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    Some((major, minor))
+}
+
+/// 根据已检测到的 FFmpeg 版本标识给出升级建议（返回 `None` 表示版本符合推荐要求）
+pub fn evaluate_ffmpeg_version_hint(version_token: &str) -> Option<String> {
+    let (_, maj_min) = parse_ffmpeg_version_line(&format!("ffmpeg version {version_token}"))?;
+    let (maj, min) = maj_min?;
+    if (maj, min) < (5, 1) {
+        Some(
+            "当前版本低于 5.1，合并 1080p/4K AV1·VP9 或 HLS 分片可能失败，强烈建议升级至 FFmpeg 7.1 或 yt-dlp 定制版"
+                .into(),
+        )
+    } else if (maj, min) < (6, 1) {
+        Some("建议升级至 FFmpeg 7.1（或 6.1+）以获得更佳的 AV1 编码与时间戳合并兼容性".into())
+    } else {
+        None
+    }
+}
+
+async fn query_ffmpeg_version(bin_path: &Path) -> Option<String> {
+    let mut cmd = Command::new(bin_path);
+    cmd.arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_hidden_command(&mut cmd);
+
+    let out = tokio::time::timeout(Duration::from_secs(5), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let text = if stdout.trim().is_empty() {
+        String::from_utf8_lossy(&out.stderr)
+    } else {
+        stdout
+    };
+    parse_ffmpeg_version_line(&text).map(|(ver, _)| ver)
+}
+
 pub async fn probe_ytdlp_env(
     custom_ytdlp: Option<&Path>,
     custom_ffmpeg: Option<&Path>,
@@ -223,10 +306,15 @@ pub async fn probe_ytdlp_env(
         None => None,
     };
     let ffmpeg_path = resolve_tool_binary("ffmpeg", custom_ffmpeg, app_data_dir);
+    let ffmpeg_version = match &ffmpeg_path {
+        Some(p) => query_ffmpeg_version(p).await,
+        None => None,
+    };
     YtDlpEnvStatus {
         ytdlp_path,
         ytdlp_version,
         ffmpeg_path,
+        ffmpeg_version,
     }
 }
 
@@ -1038,5 +1126,42 @@ mod tests {
         assert_eq!(tick.frag_index, Some(3));
         assert_eq!(tick.frag_count, Some(6));
         assert!(parse_ytdlp_progress_line("[download] 50.0% of 1.00MiB").is_none());
+    }
+
+    #[test]
+    fn test_parse_and_evaluate_ffmpeg_versions() {
+        assert_eq!(
+            parse_ffmpeg_version_line(
+                "ffmpeg version 7.1-full_build-www.gyan.dev Copyright (c) 2000-2024"
+            ),
+            Some(("7.1-full_build-www.gyan.dev".into(), Some((7, 1))))
+        );
+        assert_eq!(
+            parse_ffmpeg_version_line(
+                "ffmpeg version n7.1-latest-win64-gpl-7.1 Copyright (c) 2000-2024"
+            ),
+            Some(("n7.1-latest-win64-gpl-7.1".into(), Some((7, 1))))
+        );
+        assert_eq!(
+            parse_ffmpeg_version_line("ffmpeg version N-118015-gabcdef-20241201 Copyright"),
+            Some(("N-118015-gabcdef-20241201".into(), None))
+        );
+        assert_eq!(
+            parse_ffmpeg_version_line("ffmpeg version 6.0-essentials_build-www.gyan.dev"),
+            Some(("6.0-essentials_build-www.gyan.dev".into(), Some((6, 0))))
+        );
+        assert_eq!(
+            parse_ffmpeg_version_line("ffmpeg version 4.4.2 Copyright (c) 2000-2021"),
+            Some(("4.4.2".into(), Some((4, 4))))
+        );
+
+        assert!(evaluate_ffmpeg_version_hint("7.1-full_build-www.gyan.dev").is_none());
+        assert!(evaluate_ffmpeg_version_hint("n7.1-latest-win64-gpl-7.1").is_none());
+        assert!(evaluate_ffmpeg_version_hint("N-118015-gabcdef-20241201").is_none());
+        assert!(
+            evaluate_ffmpeg_version_hint("6.0-essentials_build-www.gyan.dev")
+                .is_some_and(|s| s.contains("7.1"))
+        );
+        assert!(evaluate_ffmpeg_version_hint("4.4.2").is_some_and(|s| s.contains("5.1")));
     }
 }

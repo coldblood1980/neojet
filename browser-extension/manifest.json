@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Neojet Download Helper",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqSwOa5Fu1cWlOlXb9XMlOq/d0DoAmZu0qWXuk9W3VP9S3wLLso+q9tvzVWcb4lKV43p8D67msO6wPHPPuYjAQ48N6BIV0EmqT2DjEPDcVUU/af5frCHllc1c0x6J140a+/ciDvoBm1wipyxon5S+DNv1+BePvJ2rnLckRo2cIc9G7Rwg9gipMy0tGfms6N1ZyD6BnIHq0UQGMby/3pnt2hFXlZ3w+tW64bukuGcsCiZo4Q4CfsrOOBiz+b3NyuNx6LBU21b5Ig8RRhuVnnKfcCtLUNjr+ItdcoQzASEePDW4gy5NZEJuxTQ5sbX5DnNSVt9YUaA3T/DjScNt7JDOiQIDAQAB",
   "description": "自动接管浏览器下载任务并携带 Cookie / Referer 拉起本地 Neojet 多线程极速下载器。",
   "permissions": [
