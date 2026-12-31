@@ -32,7 +32,7 @@
 - [x] **M6：经典进阶功能打磨与 Release 便携生产包发布**
   - 经典通配符批量下载生成器（支持 FlashGet `(*)` 补零序列与 `[01..99]` / `[a..z]` 区间语法及实时首尾预览）
   - 全局设置面板与 SQLite `app_settings` 持久化（并发任务数、默认线程数、默认目录、完成后自动打开目录 / 退出 / 锁屏挂机动作、一键修复浏览器宿主注册表）
-  - 多分辨率高清 EXE 图标嵌入、无黑框 Release 优化构建与 `dist/Neojet-v0.3.0-win64` 独立便携发布包
+  - 多分辨率高清 EXE 图标嵌入、无黑框 Release 优化构建与 `dist/Neojet-v0.4.0-win64` 独立便携发布包
 - [x] **M7：BT / 磁力链接驱动 (`librqbit`)、FTP / FTPS (`suppaftp`) 与 MHT 多镜像源加速**
   - **BitTorrent / Magnet 磁力链接驱动 (`librqbit`)**：支持 `magnet:?xt=urn:btih:...`（含 BEP-0009 元数据解析与 `x.pe=` 直连节点）、本地与远程 `.torrent` 种子文件、DHT / Tracker / uTP / TCP 节点发现，并将 BT Piece 位图实时映射至底部 240 格经典区块图
   - **FTP / FTPS 多线程断点续传驱动 (`suppaftp`)**：支持 `ftp://` 与显式 TLS `ftps://`（支持账号密码认证与匿名登录）、`SIZE` 探测与 RFC 3659 `REST <offset>` 多连接并发分片下载
@@ -52,6 +52,10 @@
   - **eD2k 全局配置与 Kad2 查源**：新增「eD2k 电驴设置」，通过多行文本框配置服务器地址、`server.met` 二进制列表源与 `nodes.dat` Kad 引导源（默认预填内置数据，支持一键恢复与 Kademlia2 UDP 节点查源）
   - **浏览器扩展 v0.1.8 监听黑名单**：在「浏览器接管」新增每行一条黑名单配置（支持域名、子域名、`*.` 通配、IP 通配、`host:port` 与 `host/path`），实时同步至扩展并跳过命中站点的自动接管
   - **FFmpeg 版本探测与构建选型建议**：流媒体组件页自动检测本地 `ffmpeg -version`，对过旧版本给出升级警告，并提供 `yt-dlp/FFmpeg-Builds` 与 `gyan.dev` 静态版选型建议及官方下载页快捷跳转
+- [x] **M10：v0.4.0 BT 文件选择与临时后缀保护、下载稳定性引擎优化与可调内存写缓存**
+  - **BT / 磁力任务选文件与 `.fg!` 临时扩展名保护**：新增「选择 BT 下载文件」对话框（支持本地/远程 `.torrent` 与磁力 BEP-0009 预解析、文件类型筛选、专属 `<父目录>\<任务名>\` 子文件夹落盘）；通过 `SelectiveBtStorageFactory` 确保未勾选文件零落盘隔离且全部 BT 任务下载/暂停期间统一使用 `.fg!` 临时扩展名，完成后刷盘释放句柄并原子重命名回正常文件名；修复 BT 任务彻底删除残留磁盘目录与兼容旧版散落文件清理
+  - **可调内存写缓存与磁盘 I/O 优化**：全局设置「下载与限速」新增 `磁盘写缓存（内存缓冲区）`（`4 ~ 512 MB`，默认 `32 MB`，支持快捷预设与热更新）；Windows NTFS 创建预分配文件时标记 `FSCTL_SET_SPARSE` 消除高位首写同步补零卡顿；HTTP/FTP/eD2k 引入 `SegmentWriteBuffer` 异步双缓冲顺序合并落盘与 `SharedSegmentTable` 双水位崩溃安全断点；BT 新增 `256 KB` 内存写回与 SHA1 零读盘命中缓存（LBA 升序批量刷盘）
+  - **HTTP/2 多连接池与速度平滑优化**：显式开启 HTTP/2 自适应流控与 `4 MB / 16 MB` 初始窗口及 4 实例条带化 `HttpClientPool`；调优 BT Peer 请求管线窗口至 `256` 并采用网卡实时接收字节流 `fetched_bytes` 统计；引入 3 秒滑动时间窗平滑测速与 `32 KB / 80ms` 细粒度限速令牌切片
 
 ---
 
@@ -87,4 +91,6 @@ cargo run -p neojet-core --example cli_download -- https://releases.ubuntu.com/2
 
 1. 打开 Chrome 访问 `chrome://extensions/`（或 Edge 访问 `edge://extensions/`）。
 2. 打开右上角/左侧的 **“开发者模式 (Developer mode)”** 开关。
-3. 点击 **“加载已解压的扩展程序 (Load unpacked)”**，选择本项目下的 `browser-extension` 文件夹即可。
+3. 任选一种方式安装：
+   - **独立扩展包 (`Neojet-Browser-Extension-v0.1.9.zip`)**：直接将 `.zip` 文件拖入扩展管理页（或解压后点击 **“加载已解压的扩展程序”** 选择解压目录）。
+   - **便携版内置目录**：点击 **“加载已解压的扩展程序 (Load unpacked)”**，选择本项目或便携包下的 `browser-extension` 文件夹即可。

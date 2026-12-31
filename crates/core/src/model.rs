@@ -183,6 +183,33 @@ impl ChecksumAlgo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BtTorrentFileEntry {
+    /// 对应 librqbit metadata.file_infos 的原始索引（用于 AddTorrentOptions::only_files）
+    pub index: usize,
+    /// 种子内相对路径（统一用 `/` 分隔展示，如 `Season 01/EP01.mkv`）
+    pub relative_path: String,
+    /// 文件字节大小
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BtTorrentPreview {
+    /// 建议的任务名称（即保存子文件夹名）
+    pub suggested_name: String,
+    /// 40 位十六进制 InfoHash
+    pub info_hash: String,
+    /// 所有非 padding 有效文件总字节数
+    pub total_size: u64,
+    /// 所有非 padding 可选文件列表
+    pub files: Vec<BtTorrentFileEntry>,
+    /// 缓存或本地 `.torrent` 路径
+    pub cached_torrent_path: Option<PathBuf>,
+    /// BEP-0009 解析期间发现的活跃 Peer (`ip:port`)
+    #[serde(default)]
+    pub seen_peers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadTask {
     pub id: TaskId,
     pub url: String,
@@ -213,6 +240,8 @@ pub struct DownloadTask {
     pub uploaded_size: u64,
     #[serde(default)]
     pub elapsed_ms: u64,
+    #[serde(default)]
+    pub bt_only_files: Option<Vec<usize>>,
 }
 
 impl DownloadTask {
@@ -641,6 +670,13 @@ fn default_true() -> bool {
 }
 
 pub const MAX_EXTRA_BT_TRACKERS: usize = 256;
+pub const DEFAULT_DISK_CACHE_MB: u32 = 32;
+pub const MIN_DISK_CACHE_MB: u32 = 4;
+pub const MAX_DISK_CACHE_MB: u32 = 512;
+
+fn default_disk_cache_mb() -> u32 {
+    DEFAULT_DISK_CACHE_MB
+}
 
 /// 内置默认 eD2k 服务器地址（默认直接展示在全局设置文本框中，可自由增删或清空）
 pub const DEFAULT_ED2K_SERVERS: &[&str] = &[
@@ -1123,6 +1159,8 @@ pub struct AppPreferences {
     pub show_dropzone: bool,
     #[serde(default)]
     pub global_speed_limit_bps: Option<u64>,
+    #[serde(default = "default_disk_cache_mb")]
+    pub disk_cache_mb: u32,
     #[serde(default = "default_true")]
     pub browser_intercept_enabled: bool,
     #[serde(default)]
@@ -1296,6 +1334,7 @@ impl Default for AppPreferences {
             clipboard_monitoring: true,
             show_dropzone: true,
             global_speed_limit_bps: None,
+            disk_cache_mb: DEFAULT_DISK_CACHE_MB,
             browser_intercept_enabled: true,
             browser_silent_download: false,
             browser_min_size_mb: 0,
@@ -1349,6 +1388,7 @@ mod tests {
         assert_eq!(prefs.theme_mode, AppThemeMode::Light);
         assert!(prefs.clipboard_monitoring);
         assert!(prefs.show_dropzone);
+        assert_eq!(prefs.disk_cache_mb, DEFAULT_DISK_CACHE_MB);
         assert_eq!(prefs.global_speed_limit_bps, None);
         assert!(prefs.browser_intercept_enabled);
         assert!(!prefs.browser_silent_download);

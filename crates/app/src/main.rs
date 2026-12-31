@@ -8,7 +8,7 @@ mod window_mgr;
 use crate::bridge::launch_background_engine;
 use crate::store::{AppStore, SettingsSection};
 use crate::views::new_task_modal::NewTaskPrefill;
-use neojet_core::UiCommand;
+use neojet_core::{ProtocolKind, UiCommand};
 use neojet_ipc::{
     BrowserTaskPayload, DEFAULT_IPC_PORT, IpcUiEvent, is_supported_task_target,
     post_ipc_open_settings_sync, post_ipc_task_sync, try_notify_existing_instance,
@@ -155,13 +155,16 @@ fn main() {
                 });
                 window_mgr::ensure_main_window_visible(store.clone(), cx);
             } else if let Some(payload) = startup_payload.clone() {
+                let is_bt = ProtocolKind::detect(&payload.url) == ProtocolKind::BitTorrent;
                 if payload.ytdlp_extract {
                     window_mgr::show_main_and_open_ytdlp(
                         store.clone(),
                         NewTaskPrefill::from(payload),
                         cx,
                     );
-                } else if payload.auto_start || store.read(cx).preferences.browser_silent_download {
+                } else if !is_bt
+                    && (payload.auto_start || store.read(cx).preferences.browser_silent_download)
+                {
                     store
                         .read(cx)
                         .submit_new_task(payload.into_create_task_req());
@@ -251,8 +254,11 @@ fn main() {
                             );
                         }
                         IpcUiEvent::BrowserTaskReceived(payload) => {
-                            let silent_dl = payload.auto_start
-                                || store_for_ipc.read(cx).preferences.browser_silent_download;
+                            let is_bt =
+                                ProtocolKind::detect(&payload.url) == ProtocolKind::BitTorrent;
+                            let silent_dl = !is_bt
+                                && (payload.auto_start
+                                    || store_for_ipc.read(cx).preferences.browser_silent_download);
                             if payload.ytdlp_extract {
                                 window_mgr::show_main_and_open_ytdlp(
                                     store_for_ipc.clone(),

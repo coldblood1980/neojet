@@ -123,7 +123,7 @@ async function refreshStatus() {
       statusText.textContent =
         data.active_tasks > 0
           ? `● 已连接 | 下载中 ${data.active_tasks} 项 (↓ ${speedStr}/s)`
-          : `● 客户端在线 v${data.version || "0.3.0"}`;
+          : `● 客户端在线 v${data.version || "0.4.0"}`;
     } else if (data && data.nativeReady) {
       statusText.className = "status online";
       focusBtn.textContent = "启动客户端";

@@ -22,6 +22,7 @@ pub enum UiCommand {
     PauseAll,
     ResumeAll,
     UpdateGlobalSpeedLimit(Option<u64>),
+    UpdateDiskCacheMb(u32),
     UpdateTaskSpeedLimit {
         id: TaskId,
         limit_bps: Option<u64>,
@@ -61,6 +62,8 @@ pub struct CreateTaskReq {
     pub mirror_urls: Vec<String>,
     #[serde(default)]
     pub ytdlp_format: Option<String>,
+    #[serde(default)]
+    pub bt_only_files: Option<Vec<usize>>,
 }
 
 impl CreateTaskReq {
@@ -76,6 +79,7 @@ impl CreateTaskReq {
             start_immediately: true,
             mirror_urls: Vec::new(),
             ytdlp_format: None,
+            bt_only_files: None,
         }
     }
 }

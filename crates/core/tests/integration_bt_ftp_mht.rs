@@ -542,11 +542,23 @@ async fn test_bittorrent_local_p2p_torrent_and_magnet_download() {
         completed_t.error_message
     );
     assert_eq!(completed_t.bt_info_hash.as_deref(), Some(info_hash.as_str()));
-    assert_eq!(completed_t.file_name, "neojet_bt_payload.bin");
+    assert_eq!(completed_t.file_name, "neojet_bt_payload");
+    assert!(
+        completed_t.target_path().is_dir(),
+        "BT 任务应保存在以任务名命名的子文件夹下"
+    );
     let _ = saw_bt_segments; // 极速回环可能在单 Tick 内完成，同时支持快照分段持久化
     assert_eq!(
-        std::fs::read(completed_t.target_path()).expect("read .torrent output"),
+        std::fs::read(completed_t.target_path().join("neojet_bt_payload.bin"))
+            .expect("read .torrent output"),
         *payload
+    );
+    assert!(
+        !completed_t
+            .target_path()
+            .join("neojet_bt_payload.bin.fg!")
+            .exists(),
+        ".torrent 下载完成后不应残留 .fg! 临时文件"
     );
 
     // 2. 测试通过 `magnet:?xt=urn:btih:...&x.pe=...` 执行 BEP-0009 元数据交换 + P2P 下载
@@ -582,10 +594,22 @@ async fn test_bittorrent_local_p2p_torrent_and_magnet_download() {
         "Magnet BEP-0009 元数据解析与下载应完成，错误: {:?}",
         completed_m.error_message
     );
-    assert_eq!(completed_m.file_name, "neojet_bt_payload.bin");
+    assert_eq!(completed_m.file_name, "magnet_preview_name");
+    assert!(
+        completed_m.target_path().is_dir(),
+        "Magnet BT 任务应保存在以任务名命名的子文件夹下"
+    );
     assert_eq!(
-        std::fs::read(completed_m.target_path()).expect("read magnet output"),
+        std::fs::read(completed_m.target_path().join("neojet_bt_payload.bin"))
+            .expect("read magnet output"),
         *payload
+    );
+    assert!(
+        !completed_m
+            .target_path()
+            .join("neojet_bt_payload.bin.fg!")
+            .exists(),
+        "Magnet 下载完成后不应残留 .fg! 临时文件"
     );
 
     let _ = engine.send(UiCommand::Shutdown);
@@ -772,8 +796,11 @@ async fn test_bt_tracker_subscription_and_custom_trackers_accelerate_torrent_and
         "无内置 Tracker 的 .torrent 应通过全局订阅 Tracker 完成下载，错误: {:?}",
         completed_t.error_message
     );
+    assert_eq!(completed_t.file_name, "tracker_accel");
+    assert!(completed_t.target_path().is_dir());
     assert_eq!(
-        std::fs::read(completed_t.target_path()).expect("read torrent file"),
+        std::fs::read(completed_t.target_path().join("tracker_accel.bin"))
+            .expect("read torrent file"),
         *payload
     );
 
@@ -801,8 +828,11 @@ async fn test_bt_tracker_subscription_and_custom_trackers_accelerate_torrent_and
         "裸 Magnet 链接应通过全局注入 Tracker 完成下载，错误: {:?}",
         completed_m.error_message
     );
+    assert_eq!(completed_m.file_name, "tracker_accel");
+    assert!(completed_m.target_path().is_dir());
     assert_eq!(
-        std::fs::read(completed_m.target_path()).expect("read magnet file"),
+        std::fs::read(completed_m.target_path().join("tracker_accel.bin"))
+            .expect("read magnet file"),
         *payload
     );
 
@@ -810,6 +840,508 @@ async fn test_bt_tracker_subscription_and_custom_trackers_accelerate_torrent_and
         announce_hits.load(Ordering::Relaxed) >= 2,
         "Mock Tracker 应至少被 .torrent 与 Magnet 各自 announce 一次，实际: {}",
         announce_hits.load(Ordering::Relaxed)
+    );
+
+    let _ = engine.send(UiCommand::Shutdown);
+    seeder.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_bt_multifile_partial_selection_subfolder_and_permanent_delete() {
+    // 故意使用非 32 KB Piece 整数倍的文件长度，强制产生跨越已选/未选文件的边界分片
+    let (ep01_data, _) = make_payload(500_123);
+    let (ad_data, _) = make_payload(111_234);
+    let (srt_data, _) = make_payload(17_777);
+
+    let temp_dir = TempDir::new().expect("temp dir");
+    let seed_root = temp_dir.path().join("seeder_session");
+    let pack_dir = seed_root.join("DemoSeasonPack");
+    std::fs::create_dir_all(pack_dir.join("junk")).expect("create junk dir");
+    std::fs::create_dir_all(pack_dir.join("sub")).expect("create sub dir");
+
+    std::fs::write(pack_dir.join("ep01.bin"), ep01_data.as_slice()).expect("write ep01");
+    std::fs::write(pack_dir.join("junk").join("ad.txt"), ad_data.as_slice()).expect("write ad");
+    std::fs::write(pack_dir.join("sub").join("ep01.srt"), srt_data.as_slice()).expect("write srt");
+
+    let seeder_opts = SessionOptions {
+        dht: None,
+        persistence: None,
+        fastresume: false,
+        disable_trackers: true,
+        disable_local_service_discovery: true,
+        ipv4_only: true,
+        listen: Some(ListenerOptions {
+            mode: ListenerMode::TcpOnly,
+            listen_addr: ([127, 0, 0, 1], 0).into(),
+            enable_upnp_port_forwarding: false,
+            ipv4_only: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let seeder = Session::new_with_opts(seed_root, seeder_opts)
+        .await
+        .expect("start seeder");
+    let seeder_addr = seeder.listen_addr().expect("seeder addr");
+
+    let (created_meta, seed_handle) = seeder
+        .create_and_serve_torrent(
+            &pack_dir,
+            CreateTorrentOptions {
+                name: Some("DemoSeasonPack"),
+                trackers: Vec::new(),
+                piece_length: Some(32 * 1024),
+            },
+        )
+        .await
+        .expect("create multi-file torrent");
+    seed_handle
+        .wait_until_initialized()
+        .await
+        .expect("seeder initialized");
+
+    let info_hash = seed_handle.info_hash().as_string();
+    let torrent_path = temp_dir.path().join("demo_pack.torrent");
+    std::fs::write(&torrent_path, created_meta.as_bytes().expect("torrent bytes"))
+        .expect("write .torrent");
+
+    let storage = Storage::open(temp_dir.path().join("bt_multifile.db")).expect("open db");
+    let dl_dir = temp_dir.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).expect("create dl_dir");
+
+    let (engine, mut events) = DownloadManager::spawn(
+        storage,
+        ManagerConfig {
+            max_concurrent_tasks: 2,
+            default_save_dir: Some(dl_dir.clone()),
+            bt_session_dir: Some(temp_dir.path().join("client_bt")),
+            disable_bt_dht: true,
+            ..Default::default()
+        },
+    )
+    .expect("spawn manager");
+
+    // 1. 预解析本地 .torrent 文件列表
+    let preview_local = engine
+        .inspect_bt_target(
+            torrent_path.to_string_lossy().into_owned(),
+            Default::default(),
+            Vec::new(),
+            neojet_core::CancelToken::new(),
+        )
+        .await
+        .expect("inspect local .torrent");
+    assert_eq!(preview_local.files.len(), 3);
+    assert_eq!(preview_local.suggested_name, "DemoSeasonPack");
+    assert_eq!(preview_local.info_hash, info_hash);
+    assert_eq!(
+        preview_local.total_size,
+        (ep01_data.len() + ad_data.len() + srt_data.len()) as u64
+    );
+
+    // 2. 预解析 magnet 链接（通过 BEP-0009 获取文件列表并自动缓存 .torrent）
+    let magnet_uri = format!("magnet:?xt=urn:btih:{info_hash}&x.pe={seeder_addr}");
+    let preview_magnet = engine
+        .inspect_bt_target(
+            magnet_uri,
+            Default::default(),
+            Vec::new(),
+            neojet_core::CancelToken::new(),
+        )
+        .await
+        .expect("inspect magnet");
+    assert_eq!(preview_magnet.files.len(), 3);
+    assert_eq!(preview_magnet.suggested_name, "DemoSeasonPack");
+
+    // 3. 仅勾选 ep01.bin 与 sub/ep01.srt，排除 junk/ad.txt，保存到自定义任务文件夹 MySelectedPack
+    let selected_indices: Vec<usize> = preview_local
+        .files
+        .iter()
+        .filter(|f| f.relative_path.ends_with("ep01.bin") || f.relative_path.ends_with("ep01.srt"))
+        .map(|f| f.index)
+        .collect();
+    assert_eq!(selected_indices.len(), 2);
+
+    let mut req = CreateTaskReq::new(torrent_path.to_string_lossy().into_owned());
+    req.file_name = Some("MySelectedPack".into());
+    req.save_dir = Some(dl_dir.clone());
+    req.mirror_urls = vec![seeder_addr.to_string()];
+    req.bt_only_files = Some(selected_indices);
+
+    let created = engine.create_task(req).await.expect("create partial bt task");
+    assert_eq!(created.file_name, "MySelectedPack");
+    assert_eq!(created.bt_only_files.as_ref().map(|v| v.len()), Some(2));
+
+    let task_folder = dl_dir.join("MySelectedPack");
+    let mut completed_opt = None;
+    while let Some(ev) = events.recv().await {
+        // 在初始化、传输中及完成的每一个事件节点，未勾选的文件与子目录绝不能被创建到下载目录
+        assert!(
+            !task_folder.join("junk").join("ad.txt").exists(),
+            "下载过程中未勾选的 junk/ad.txt 绝不应被创建"
+        );
+        assert!(
+            !task_folder.join("junk").exists(),
+            "下载过程中未勾选文件所在的空目录 junk 绝不应被创建"
+        );
+        if let EngineEvent::TaskUpdated(t) = ev {
+            if t.id == created.id && matches!(t.status, TaskStatus::Completed | TaskStatus::Failed) {
+                completed_opt = Some(t);
+                break;
+            }
+        }
+    }
+    let completed = completed_opt.expect("partial bt finished");
+    assert_eq!(
+        completed.status,
+        TaskStatus::Completed,
+        "多文件部分勾选 BT 任务应完成，错误: {:?}",
+        completed.error_message
+    );
+
+    assert_eq!(completed.target_path(), task_folder);
+    assert!(task_folder.is_dir(), "文件必须保存在以任务名命名的文件夹下");
+
+    // 验证父目录 dl_dir 下只有 MySelectedPack，没有散落文件
+    let root_entries: Vec<_> = std::fs::read_dir(&dl_dir)
+        .expect("read dl_dir")
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(root_entries, vec!["MySelectedPack"]);
+
+    // 验证已勾选文件内容完整且无残留 .fg! 临时扩展名
+    assert_eq!(
+        std::fs::read(task_folder.join("ep01.bin")).expect("read ep01"),
+        *ep01_data
+    );
+    assert_eq!(
+        std::fs::read(task_folder.join("sub").join("ep01.srt")).expect("read srt"),
+        *srt_data
+    );
+    assert!(
+        !task_folder.join("ep01.bin.fg!").exists(),
+        "完成后不应残留 ep01.bin.fg!"
+    );
+    assert!(
+        !task_folder.join("sub").join("ep01.srt.fg!").exists(),
+        "完成后不应残留 sub/ep01.srt.fg!"
+    );
+    assert!(
+        !task_folder.join("junk").join("ad.txt.fg!").exists(),
+        "未勾选文件不应生成 junk/ad.txt.fg!"
+    );
+    // 验证未勾选的占位文件及空子目录已被清理
+    assert!(
+        !task_folder.join("junk").join("ad.txt").exists(),
+        "未勾选的 junk/ad.txt 应被清理"
+    );
+    assert!(
+        !task_folder.join("junk").exists(),
+        "未勾选文件留下的空目录 junk 应被清理"
+    );
+
+    // 4. 普通删除 (delete_file: false) 必须保留磁盘文件夹
+    engine
+        .send(UiCommand::CancelTask {
+            id: created.id,
+            delete_file: false,
+        })
+        .expect("soft delete");
+    while let Some(ev) = events.recv().await {
+        if matches!(ev, EngineEvent::TaskRemoved(id) if id == created.id) {
+            break;
+        }
+    }
+    assert!(task_folder.is_dir(), "普通删除应保留 BT 任务磁盘文件夹");
+
+    // 5. 重新加入同一任务（验证同名文件夹自动校验秒完成），再执行彻底删除 (delete_file: true)
+    let mut req2 = CreateTaskReq::new(torrent_path.to_string_lossy().into_owned());
+    req2.file_name = Some("MySelectedPack".into());
+    req2.save_dir = Some(dl_dir.clone());
+    req2.mirror_urls = vec![seeder_addr.to_string()];
+    req2.bt_only_files = completed.bt_only_files.clone();
+
+    let recreated = engine.create_task(req2).await.expect("recreate bt task");
+    while let Some(ev) = events.recv().await {
+        if let EngineEvent::TaskUpdated(t) = ev {
+            if t.id == recreated.id && matches!(t.status, TaskStatus::Completed | TaskStatus::Failed)
+            {
+                assert_eq!(t.status, TaskStatus::Completed);
+                break;
+            }
+        }
+    }
+
+    engine
+        .send(UiCommand::CancelTask {
+            id: recreated.id,
+            delete_file: true,
+        })
+        .expect("permanent delete");
+    while let Some(ev) = events.recv().await {
+        if matches!(ev, EngineEvent::TaskRemoved(id) if id == recreated.id) {
+            break;
+        }
+    }
+
+    // 等待可能的短暂重试释放完成
+    for _ in 0..20 {
+        if !task_folder.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        !task_folder.exists(),
+        "彻底删除 BT 任务必须将整个任务文件夹及内部文件从磁盘删除"
+    );
+
+    let _ = engine.send(UiCommand::Shutdown);
+    seeder.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_bt_legacy_scattered_files_permanent_delete_compatibility() {
+    let temp_dir = TempDir::new().expect("temp dir");
+    let seed_root = temp_dir.path().join("seeder");
+    let pack_dir = seed_root.join("LegacyPack");
+    std::fs::create_dir_all(pack_dir.join("nested")).expect("create nested");
+    std::fs::write(pack_dir.join("a.bin"), b"hello").expect("write a.bin");
+    std::fs::write(pack_dir.join("nested").join("b.txt"), b"world").expect("write b.txt");
+
+    let seeder = Session::new_with_opts(
+        seed_root,
+        SessionOptions {
+            dht: None,
+            persistence: None,
+            fastresume: false,
+            disable_trackers: true,
+            disable_local_service_discovery: true,
+            ipv4_only: true,
+            listen: Some(ListenerOptions {
+                mode: ListenerMode::TcpOnly,
+                listen_addr: ([127, 0, 0, 1], 0).into(),
+                enable_upnp_port_forwarding: false,
+                ipv4_only: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("start seeder");
+    let (meta, _) = seeder
+        .create_and_serve_torrent(
+            &pack_dir,
+            CreateTorrentOptions {
+                name: Some("LegacyPack"),
+                trackers: Vec::new(),
+                piece_length: Some(16 * 1024),
+            },
+        )
+        .await
+        .expect("create legacy torrent");
+    let torrent_path = temp_dir.path().join("legacy.torrent");
+    std::fs::write(&torrent_path, meta.as_bytes().expect("bytes")).expect("write torrent");
+
+    // 模拟旧版 v0.3.0 散落存放在 save_dir 根目录的文件
+    let dl_dir = temp_dir.path().join("legacy_dl");
+    std::fs::create_dir_all(dl_dir.join("nested")).expect("create dl nested");
+    std::fs::write(dl_dir.join("a.bin"), b"hello").expect("write scattered a.bin");
+    std::fs::write(dl_dir.join("nested").join("b.txt"), b"world").expect("write scattered b.txt");
+    std::fs::write(dl_dir.join("unrelated.txt"), b"keep me").expect("write unrelated");
+
+    let storage = Storage::open(temp_dir.path().join("legacy.db")).expect("open db");
+    let (engine, mut events) = DownloadManager::spawn(
+        storage,
+        ManagerConfig {
+            default_save_dir: Some(dl_dir.clone()),
+            disable_bt_dht: true,
+            ..Default::default()
+        },
+    )
+    .expect("spawn manager");
+
+    let mut req = CreateTaskReq::new(torrent_path.to_string_lossy().into_owned());
+    req.file_name = Some("LegacyPack".into());
+    req.save_dir = Some(dl_dir.clone());
+    req.start_immediately = false;
+    let task = engine.create_task(req).await.expect("create paused legacy task");
+
+    assert!(!dl_dir.join("LegacyPack").exists());
+
+    engine
+        .send(UiCommand::CancelTask {
+            id: task.id,
+            delete_file: true,
+        })
+        .expect("permanent delete legacy");
+    while let Some(ev) = events.recv().await {
+        if matches!(ev, EngineEvent::TaskRemoved(id) if id == task.id) {
+            break;
+        }
+    }
+
+    assert!(!dl_dir.join("a.bin").exists(), "旧版散落 a.bin 应被清理");
+    assert!(
+        !dl_dir.join("nested").join("b.txt").exists(),
+        "旧版散落 nested/b.txt 应被清理"
+    );
+    assert!(!dl_dir.join("nested").exists(), "旧版散落空目录 nested 应被清理");
+    assert!(dl_dir.join("unrelated.txt").exists(), "无关文件绝不应被误删");
+    assert!(dl_dir.exists(), "父下载目录绝不应被删除");
+
+    let _ = engine.send(UiCommand::Shutdown);
+    seeder.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_bt_temp_extension_during_download_pause_resume_and_final_rename() {
+    let (payload, sha256_hex) = make_payload(1024 * 1024); // 1 MB
+    let temp_dir = TempDir::new().expect("temp dir");
+
+    let seeder_dir = temp_dir.path().join("seeder");
+    std::fs::create_dir_all(&seeder_dir).expect("create seeder dir");
+    let seed_file = seeder_dir.join("movie.mkv");
+    std::fs::write(&seed_file, payload.as_slice()).expect("write seed file");
+
+    let seeder_opts = SessionOptions {
+        dht: None,
+        persistence: None,
+        fastresume: false,
+        disable_trackers: true,
+        disable_local_service_discovery: true,
+        ipv4_only: true,
+        listen: Some(ListenerOptions {
+            mode: ListenerMode::TcpOnly,
+            listen_addr: ([127, 0, 0, 1], 0).into(),
+            enable_upnp_port_forwarding: false,
+            ipv4_only: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let seeder = Session::new_with_opts(seeder_dir.clone(), seeder_opts)
+        .await
+        .expect("start seeder session");
+    let seeder_addr = seeder.listen_addr().expect("seeder listen addr");
+
+    let (created_meta, seed_handle) = seeder
+        .create_and_serve_torrent(
+            &seed_file,
+            CreateTorrentOptions {
+                name: Some("movie.mkv"),
+                trackers: Vec::new(),
+                piece_length: Some(64 * 1024),
+            },
+        )
+        .await
+        .expect("create torrent");
+    seed_handle
+        .wait_until_initialized()
+        .await
+        .expect("seeder initialized");
+
+    let torrent_path = temp_dir.path().join("movie.torrent");
+    std::fs::write(&torrent_path, created_meta.as_bytes().expect("torrent bytes"))
+        .expect("write .torrent");
+
+    let storage = Storage::open(temp_dir.path().join("bt_temp_ext.db")).expect("open db");
+    let dl_dir = temp_dir.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).expect("create dl_dir");
+
+    let (engine, mut events) = DownloadManager::spawn(
+        storage,
+        ManagerConfig {
+            max_concurrent_tasks: 2,
+            default_save_dir: Some(dl_dir.clone()),
+            bt_session_dir: Some(temp_dir.path().join("client_bt")),
+            disable_bt_dht: true,
+            ..Default::default()
+        },
+    )
+    .expect("spawn manager");
+
+    // 1. 无 Peer 启动下载 -> 应处于 Downloading 状态，且磁盘上是 movie.mkv.fg! 而非 movie.mkv
+    let mut req = CreateTaskReq::new(torrent_path.to_string_lossy().into_owned());
+    req.save_dir = Some(dl_dir.clone());
+    req.expected_checksum = Some((ChecksumAlgo::Sha256, sha256_hex));
+    let created = engine.create_task(req).await.expect("create bt task");
+
+    while let Some(ev) = events.recv().await {
+        if let EngineEvent::TaskUpdated(t) = ev {
+            if t.id == created.id && t.status == TaskStatus::Downloading {
+                break;
+            }
+            if t.id == created.id && t.status == TaskStatus::Failed {
+                panic!("BT task failed unexpectedly: {:?}", t.error_message);
+            }
+        }
+    }
+
+    let task_folder = created.target_path();
+    let temp_file = task_folder.join("movie.mkv.fg!");
+    let final_file = task_folder.join("movie.mkv");
+
+    assert!(
+        temp_file.is_file(),
+        "下载中必须在磁盘创建带临时扩展名的文件: {}",
+        temp_file.display()
+    );
+    assert!(
+        !final_file.exists(),
+        "下载中绝不应存在正式文件名: {}",
+        final_file.display()
+    );
+
+    // 2. 暂停任务 -> 临时文件仍保留，正式文件仍不存在
+    engine
+        .send(UiCommand::PauseTask(created.id))
+        .expect("pause bt task");
+    while let Some(ev) = events.recv().await {
+        if let EngineEvent::TaskUpdated(t) = ev {
+            if t.id == created.id && t.status == TaskStatus::Paused {
+                break;
+            }
+        }
+    }
+    assert!(temp_file.is_file(), "暂停后应保留 .fg! 临时文件");
+    assert!(!final_file.exists(), "暂停后不应提前重命名为正式文件名");
+
+    // 3. 补充做种节点并恢复下载 -> 完成后自动改名为 movie.mkv 且无残留 .fg!
+    engine
+        .send(UiCommand::UpdateTaskMirrors {
+            id: created.id,
+            mirror_urls: vec![seeder_addr.to_string()],
+        })
+        .expect("update mirror peers");
+    engine
+        .send(UiCommand::ResumeTask(created.id))
+        .expect("resume bt task");
+
+    let mut finished = None;
+    while let Some(ev) = events.recv().await {
+        if let EngineEvent::TaskUpdated(t) = ev {
+            if t.id == created.id && matches!(t.status, TaskStatus::Completed | TaskStatus::Failed)
+            {
+                finished = Some(t);
+                break;
+            }
+        }
+    }
+    let done = finished.expect("bt task finished");
+    assert_eq!(
+        done.status,
+        TaskStatus::Completed,
+        "恢复下载后应完成，错误: {:?}",
+        done.error_message
+    );
+    assert!(final_file.is_file(), "完成后应重命名为正常文件名 movie.mkv");
+    assert!(!temp_file.exists(), "完成后不应残留 movie.mkv.fg!");
+    assert_eq!(
+        std::fs::read(&final_file).expect("read final movie.mkv"),
+        *payload
     );
 
     let _ = engine.send(UiCommand::Shutdown);

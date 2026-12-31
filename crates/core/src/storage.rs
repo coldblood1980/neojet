@@ -67,7 +67,8 @@ impl Storage {
                 mirrors_json TEXT NOT NULL DEFAULT '[]',
                 bt_info_hash TEXT,
                 uploaded_size INTEGER NOT NULL DEFAULT 0,
-                elapsed_ms INTEGER NOT NULL DEFAULT 0
+                elapsed_ms INTEGER NOT NULL DEFAULT 0,
+                bt_only_files_json TEXT
             );
 
             CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
@@ -117,6 +118,7 @@ impl Storage {
             ("bt_info_hash", "ALTER TABLE tasks ADD COLUMN bt_info_hash TEXT"),
             ("uploaded_size", "ALTER TABLE tasks ADD COLUMN uploaded_size INTEGER NOT NULL DEFAULT 0"),
             ("elapsed_ms", "ALTER TABLE tasks ADD COLUMN elapsed_ms INTEGER NOT NULL DEFAULT 0"),
+            ("bt_only_files_json", "ALTER TABLE tasks ADD COLUMN bt_only_files_json TEXT"),
         ];
 
         for (col, ddl) in additions {
@@ -268,6 +270,10 @@ impl Storage {
     pub fn upsert_task(&self, task: &DownloadTask) -> CoreResult<()> {
         let headers_json = serde_json::to_string(&task.headers)?;
         let mirrors_json = serde_json::to_string(&task.mirror_urls)?;
+        let bt_only_files_json: Option<String> = match &task.bt_only_files {
+            Some(v) => Some(serde_json::to_string(v)?),
+            None => None,
+        };
         let (checksum_algo, checksum_val) = match &task.expected_checksum {
             Some((algo, val)) => (Some(algo.as_str().to_string()), Some(val.clone())),
             None => (None, None),
@@ -280,13 +286,13 @@ impl Storage {
                 total_size, downloaded_size, status, accept_ranges, max_threads,
                 etag, last_modified, headers_json, speed_limit_bps,
                 checksum_algo, checksum_value, error_message, created_at, completed_at,
-                protocol, mirrors_json, bt_info_hash, uploaded_size, elapsed_ms
+                protocol, mirrors_json, bt_info_hash, uploaded_size, elapsed_ms, bt_only_files_json
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
                 ?7, ?8, ?9, ?10, ?11,
                 ?12, ?13, ?14, ?15,
                 ?16, ?17, ?18, ?19, ?20,
-                ?21, ?22, ?23, ?24, ?25
+                ?21, ?22, ?23, ?24, ?25, ?26
             )
             ON CONFLICT(id) DO UPDATE SET
                 final_url = excluded.final_url,
@@ -310,7 +316,8 @@ impl Storage {
                 mirrors_json = excluded.mirrors_json,
                 bt_info_hash = excluded.bt_info_hash,
                 uploaded_size = excluded.uploaded_size,
-                elapsed_ms = excluded.elapsed_ms
+                elapsed_ms = excluded.elapsed_ms,
+                bt_only_files_json = excluded.bt_only_files_json
             ",
             params![
                 task.id.to_string(),
@@ -338,6 +345,7 @@ impl Storage {
                 task.bt_info_hash,
                 task.uploaded_size as i64,
                 task.elapsed_ms as i64,
+                bt_only_files_json,
             ],
         )?;
         Ok(())
@@ -409,7 +417,7 @@ impl Storage {
                     total_size, downloaded_size, status, accept_ranges, max_threads,
                     etag, last_modified, headers_json, speed_limit_bps,
                     checksum_algo, checksum_value, error_message, created_at, completed_at,
-                    protocol, mirrors_json, bt_info_hash, uploaded_size, elapsed_ms
+                    protocol, mirrors_json, bt_info_hash, uploaded_size, elapsed_ms, bt_only_files_json
              FROM tasks ORDER BY created_at DESC",
         )?;
 
@@ -428,7 +436,7 @@ impl Storage {
                     total_size, downloaded_size, status, accept_ranges, max_threads,
                     etag, last_modified, headers_json, speed_limit_bps,
                     checksum_algo, checksum_value, error_message, created_at, completed_at,
-                    protocol, mirrors_json, bt_info_hash, uploaded_size, elapsed_ms
+                    protocol, mirrors_json, bt_info_hash, uploaded_size, elapsed_ms, bt_only_files_json
              FROM tasks WHERE id = ?1",
         )?;
 
@@ -516,6 +524,9 @@ impl Storage {
             bt_info_hash: row.get(22)?,
             uploaded_size: row.get::<_, i64>(23).unwrap_or(0).max(0) as u64,
             elapsed_ms: row.get::<_, i64>(24).unwrap_or(0).max(0) as u64,
+            bt_only_files: row
+                .get::<_, Option<String>>(25)?
+                .and_then(|s| serde_json::from_str::<Vec<usize>>(&s).ok()),
         })
     }
 }
@@ -567,5 +578,15 @@ mod tests {
         assert_eq!(tasks[0].protocol, ProtocolKind::Http);
         assert!(tasks[0].mirror_urls.is_empty());
         assert_eq!(tasks[0].elapsed_ms, 0);
+        assert_eq!(tasks[0].bt_only_files, None);
+
+        let mut updated = tasks[0].clone();
+        updated.bt_only_files = Some(vec![0, 2]);
+        storage.upsert_task(&updated).expect("upsert bt_only_files");
+        let reloaded = storage
+            .get_task(updated.id)
+            .expect("get task")
+            .expect("task exists");
+        assert_eq!(reloaded.bt_only_files, Some(vec![0, 2]));
     }
 }

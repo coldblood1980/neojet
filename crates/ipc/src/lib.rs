@@ -144,7 +144,9 @@ pub fn is_supported_task_target(raw: &str) -> bool {
     {
         return url::Url::parse(trimmed).is_ok();
     }
-    if lower.ends_with(".torrent") {
+    if lower.ends_with(".torrent")
+        || (trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
         return true;
     }
     false

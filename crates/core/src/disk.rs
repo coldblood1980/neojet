@@ -1,5 +1,5 @@
 use crate::error::{CoreError, CoreResult};
-use crate::model::ChecksumAlgo;
+use crate::model::{ChecksumAlgo, MAX_DISK_CACHE_MB, MIN_DISK_CACHE_MB};
 use bytes::Bytes;
 use chrono::{DateTime, Datelike, NaiveDateTime, Utc};
 use md5::Md5;
@@ -9,6 +9,155 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+const MIN_WORKER_FLUSH_CHUNK_BYTES: usize = 256 * 1024;
+const MAX_WORKER_FLUSH_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+
+/// 标记 Windows NTFS 文件为稀疏文件，避免高偏移首次写入触发内核同步补零阻塞所有线程
+#[cfg(windows)]
+pub fn mark_file_sparse(file: &File) {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+
+    unsafe extern "system" {
+        fn DeviceIoControl(
+            h_device: *mut c_void,
+            dw_io_control_code: u32,
+            lp_in_buffer: *const c_void,
+            n_in_buffer_size: u32,
+            lp_out_buffer: *mut c_void,
+            n_out_buffer_size: u32,
+            lp_bytes_returned: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+    }
+
+    let handle = file.as_raw_handle();
+    let mut bytes_returned: u32 = 0;
+    unsafe {
+        let _ = DeviceIoControl(
+            handle,
+            FSCTL_SET_SPARSE,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn mark_file_sparse(_file: &File) {}
+
+/// 按任务内存缓冲区预算与并发线程数计算单线程异步刷盘聚合块大小（256 KB ~ 16 MB）
+/// 每个活跃线程最多占用 2 块（1 块内存收包聚合 + 1 块后台刷盘）。
+pub fn compute_worker_flush_chunk_bytes(disk_cache_mb: u32, worker_count: u8) -> usize {
+    let total_bytes =
+        (disk_cache_mb.clamp(MIN_DISK_CACHE_MB, MAX_DISK_CACHE_MB) as usize) * 1024 * 1024;
+    let slots = usize::from(worker_count.max(1)).saturating_mul(2);
+    (total_bytes / slots).clamp(MIN_WORKER_FLUSH_CHUNK_BYTES, MAX_WORKER_FLUSH_CHUNK_BYTES)
+}
+
+/// 异步双缓冲写聚合器：在内存中将小包聚合为大块连续顺序写入，
+/// 并通过容量为 1 的有界通道将磁盘 I/O 与网络接收协程完全解耦。
+pub struct SegmentWriteBuffer {
+    flush_chunk_bytes: usize,
+    buf_start_offset: u64,
+    buf: Vec<u8>,
+    tx: Option<mpsc::Sender<(u64, Bytes)>>,
+    writer_task: Option<JoinHandle<CoreResult<()>>>,
+}
+
+impl SegmentWriteBuffer {
+    pub fn new<F>(disk: RandomAccessFile, flush_chunk_bytes: usize, on_flushed: F) -> Self
+    where
+        F: Fn(u64) + Send + 'static,
+    {
+        let chunk_size = flush_chunk_bytes.max(1);
+        let (tx, mut rx) = mpsc::channel::<(u64, Bytes)>(1);
+        let writer_task = tokio::spawn(async move {
+            while let Some((offset, bytes)) = rx.recv().await {
+                let end_offset = offset.saturating_add(bytes.len() as u64);
+                disk.write_all_at(offset, bytes).await?;
+                on_flushed(end_offset);
+            }
+            Ok(())
+        });
+
+        Self {
+            flush_chunk_bytes: chunk_size,
+            buf_start_offset: 0,
+            buf: Vec::with_capacity(chunk_size),
+            tx: Some(tx),
+            writer_task: Some(writer_task),
+        }
+    }
+
+    pub async fn write(&mut self, offset: u64, data: &[u8]) -> CoreResult<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        if self.buf.is_empty() {
+            self.buf_start_offset = offset;
+        } else if offset != self.buf_start_offset.saturating_add(self.buf.len() as u64) {
+            self.submit_current_buffer().await?;
+            self.buf_start_offset = offset;
+        }
+
+        self.buf.extend_from_slice(data);
+        if self.buf.len() >= self.flush_chunk_bytes {
+            self.submit_current_buffer().await?;
+        }
+        Ok(())
+    }
+
+    async fn submit_current_buffer(&mut self) -> CoreResult<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let offset = self.buf_start_offset;
+        let next_cap = self.flush_chunk_bytes;
+        let raw = std::mem::replace(&mut self.buf, Vec::with_capacity(next_cap));
+        let bytes = Bytes::from(raw);
+
+        let Some(tx) = self.tx.as_ref() else {
+            return Err(CoreError::Internal("写聚合器通道已关闭".into()));
+        };
+        if tx.send((offset, bytes)).await.is_err() {
+            // 后台写盘协程已提前因错误退出，等待并返回真实 I/O 错误
+            if let Some(handle) = self.writer_task.take() {
+                match handle.await {
+                    Ok(Err(e)) => return Err(e),
+                    Err(join_err) => {
+                        return Err(CoreError::Internal(format!("异步写盘协程异常: {join_err}")));
+                    }
+                    Ok(Ok(())) => {}
+                }
+            }
+            return Err(CoreError::Internal("异步写盘通道意外断开".into()));
+        }
+        Ok(())
+    }
+
+    /// 将当前缓冲区剩余字节全部送入后台并等待所有在途写入 100% 落盘完成
+    pub async fn finish(mut self) -> CoreResult<()> {
+        let submit_res = self.submit_current_buffer().await;
+        drop(self.tx.take());
+        if let Some(handle) = self.writer_task.take() {
+            let join_res = handle
+                .await
+                .map_err(|e| CoreError::Internal(format!("异步写盘协程异常: {e}")))?;
+            join_res?;
+        }
+        submit_res
+    }
+}
 
 /// 支持多线程并发按偏移无锁随机写的临时文件句柄
 #[derive(Clone)]
@@ -33,6 +182,7 @@ impl RandomAccessFile {
                 .open(&temp_path)?;
 
             if let Some(total) = preallocate_size {
+                mark_file_sparse(&file);
                 let current_len = file.metadata()?.len();
                 if current_len != total {
                     file.set_len(total)?;
@@ -394,5 +544,42 @@ mod tests {
                 .expect("duration diff");
             assert!(crt_diff <= Duration::from_secs(2), "created diff={crt_diff:?}");
         }
+    }
+
+    #[test]
+    fn test_compute_worker_flush_chunk_bytes_scaling() {
+        assert_eq!(compute_worker_flush_chunk_bytes(32, 8), 2 * 1024 * 1024);
+        assert_eq!(compute_worker_flush_chunk_bytes(4, 32), 256 * 1024);
+        assert_eq!(compute_worker_flush_chunk_bytes(512, 1), 16 * 1024 * 1024);
+        assert_eq!(compute_worker_flush_chunk_bytes(128, 8), 8 * 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn test_segment_write_buffer_coalesces_contiguous_and_non_contiguous() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let path = temp.path().join("buf_test.fg!");
+        let disk = RandomAccessFile::open_or_create(path.clone(), Some(4096))
+            .await
+            .expect("open disk");
+
+        let flushed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let flushed_cb = Arc::clone(&flushed);
+        let mut wb = SegmentWriteBuffer::new(disk.clone(), 16, move |end| {
+            flushed_cb.lock().expect("lock").push(end);
+        });
+
+        // 连续写入触发聚合刷盘
+        wb.write(0, b"01234567").await.expect("write 1");
+        wb.write(8, b"89ABCDEF").await.expect("write 2");
+        // 非连续偏移应先刷写前一缓冲再切换新偏移
+        wb.write(32, b"XYZ").await.expect("write 3");
+        wb.write(35, b"!").await.expect("write 4");
+        wb.finish().await.expect("finish");
+
+        let data = std::fs::read(&path).expect("read back");
+        assert_eq!(&data[0..16], b"0123456789ABCDEF");
+        assert_eq!(&data[32..36], b"XYZ!");
+        let marks = flushed.lock().expect("lock").clone();
+        assert_eq!(marks, vec![16, 36]);
     }
 }

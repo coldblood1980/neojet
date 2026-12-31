@@ -1,19 +1,21 @@
-use crate::disk::RandomAccessFile;
+use crate::disk::{RandomAccessFile, SegmentWriteBuffer};
 use crate::error::{CoreError, CoreResult};
 use crate::http_driver::{
     tokio_util_cancel::CancelToken, AssignedSegmentWork, ProbeMetadata, SharedSegmentTable,
 };
 use crate::limiter::HierarchicalLimiter;
-use bytes::Bytes;
 use percent_encoding::percent_decode_str;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use suppaftp::tokio::{
     AsyncFtpStream, AsyncRustlsConnector, AsyncRustlsFtpStream, ImplAsyncFtpStream, TokioTlsStream,
 };
 use suppaftp::types::FileType;
 use suppaftp::Status;
 use tokio::io::AsyncReadExt;
+
+const FTP_STALL_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone)]
 pub struct ParsedFtpTarget {
@@ -194,9 +196,10 @@ pub async fn download_ftp_segment(
     raw_url: &str,
     accept_ranges: bool,
     work: &AssignedSegmentWork,
-    seg_table: &SharedSegmentTable,
+    seg_table: &Arc<SharedSegmentTable>,
     disk: &RandomAccessFile,
     limiter: &HierarchicalLimiter,
+    flush_chunk_bytes: usize,
     cancel_token: &CancelToken,
 ) -> CoreResult<()> {
     let target = ParsedFtpTarget::parse(raw_url)?;
@@ -224,6 +227,7 @@ pub async fn download_ftp_segment(
             seg_table,
             disk,
             limiter,
+            flush_chunk_bytes,
             cancel_token,
         )
         .await
@@ -242,6 +246,7 @@ pub async fn download_ftp_segment(
             seg_table,
             disk,
             limiter,
+            flush_chunk_bytes,
             cancel_token,
         )
         .await
@@ -254,9 +259,10 @@ async fn retr_segment_on_stream<T: TokioTlsStream + Unpin + Send + 'static>(
     target: &ParsedFtpTarget,
     accept_ranges: bool,
     work: &AssignedSegmentWork,
-    seg_table: &SharedSegmentTable,
+    seg_table: &Arc<SharedSegmentTable>,
     disk: &RandomAccessFile,
     limiter: &HierarchicalLimiter,
+    flush_chunk_bytes: usize,
     cancel_token: &CancelToken,
 ) -> CoreResult<()> {
     if work.start_offset > 0 && !accept_ranges {
@@ -296,14 +302,35 @@ async fn retr_segment_on_stream<T: TokioTlsStream + Unpin + Send + 'static>(
         }
     };
 
-    let mut buf = vec![0u8; 32 * 1024];
+    let table_for_flush = Arc::clone(seg_table);
+    let seg_idx = work.seg_index;
+    let mut write_buf = SegmentWriteBuffer::new(disk.clone(), flush_chunk_bytes, move |end| {
+        table_for_flush.confirm_flushed(seg_idx, end);
+    });
+
+    let mut buf = vec![0u8; 64 * 1024];
     let mut offset = work.start_offset;
+    let mut stream_err: Option<CoreError> = None;
+    let mut reached_early = false;
 
     loop {
         let n = tokio::select! {
-            _ = cancel_token.cancelled() => return Err(CoreError::Cancelled),
-            r = data_stream.read(&mut buf) => {
-                r.map_err(CoreError::Io)?
+            _ = cancel_token.cancelled() => {
+                stream_err = Some(CoreError::Cancelled);
+                break;
+            }
+            r = tokio::time::timeout(FTP_STALL_TIMEOUT, data_stream.read(&mut buf)) => {
+                match r {
+                    Ok(Ok(sz)) => sz,
+                    Ok(Err(e)) => {
+                        stream_err = Some(CoreError::Io(e));
+                        break;
+                    }
+                    Err(_) => {
+                        stream_err = Some(CoreError::Ftp("FTP 数据流 15 秒无响应，自动重连".into()));
+                        break;
+                    }
+                }
             }
         };
 
@@ -314,18 +341,32 @@ async fn retr_segment_on_stream<T: TokioTlsStream + Unpin + Send + 'static>(
         let (write_len, reached_end) = seg_table.claim_chunk(work.seg_index, offset, n);
         if write_len > 0 {
             limiter.acquire(write_len).await;
-            let bytes = Bytes::copy_from_slice(&buf[..write_len]);
-            if let Err(io_err) = disk.write_all_at(offset, bytes).await {
-                seg_table.mark_failure(work.seg_index, Some(offset));
+            if let Err(io_err) = write_buf.write(offset, &buf[..write_len]).await {
+                let _ = write_buf.finish().await;
+                seg_table.rollback_unflushed(work.seg_index);
                 return Err(io_err);
             }
             offset += write_len as u64;
         }
 
         if reached_end {
-            // 已写满当前分片上界（或后半段已被空闲线程窃取），直接释放数据流与控制连接以立即断流
-            return Ok(());
+            reached_early = true;
+            break;
         }
+    }
+
+    if let Err(flush_err) = write_buf.finish().await {
+        seg_table.rollback_unflushed(work.seg_index);
+        return Err(flush_err);
+    }
+
+    if let Some(err) = stream_err {
+        return Err(err);
+    }
+
+    if reached_early {
+        // 已写满当前分片上界（或后半段已被空闲线程窃取），直接释放数据流与控制连接以立即断流
+        return Ok(());
     }
 
     let _ = data_stream.finish().await;
@@ -345,6 +386,7 @@ pub async fn execute_ftp_unknown_size_download(
     downloaded_counter: Arc<AtomicU64>,
     disk: RandomAccessFile,
     limiter: HierarchicalLimiter,
+    flush_chunk_bytes: usize,
     cancel_token: CancelToken,
 ) -> CoreResult<u64> {
     let target = ParsedFtpTarget::parse(raw_url)?;
@@ -365,6 +407,7 @@ pub async fn execute_ftp_unknown_size_download(
             downloaded_counter,
             disk,
             limiter,
+            flush_chunk_bytes,
             cancel_token,
         )
         .await
@@ -378,6 +421,7 @@ pub async fn execute_ftp_unknown_size_download(
             downloaded_counter,
             disk,
             limiter,
+            flush_chunk_bytes,
             cancel_token,
         )
         .await
@@ -390,6 +434,7 @@ async fn retr_unknown_size_on_stream<T: TokioTlsStream + Unpin + Send + 'static>
     downloaded_counter: Arc<AtomicU64>,
     disk: RandomAccessFile,
     limiter: HierarchicalLimiter,
+    flush_chunk_bytes: usize,
     cancel_token: CancelToken,
 ) -> CoreResult<u64> {
     ftp.set_passive_nat_workaround(true);
@@ -405,22 +450,46 @@ async fn retr_unknown_size_on_stream<T: TokioTlsStream + Unpin + Send + 'static>
         .await
         .map_err(|e| CoreError::Ftp(format!("FTP RETR 失败: {e}")))?;
 
-    let mut buf = vec![0u8; 32 * 1024];
+    let mut write_buf = SegmentWriteBuffer::new(disk.clone(), flush_chunk_bytes, |_| {});
+    let mut buf = vec![0u8; 64 * 1024];
     let mut offset: u64 = 0;
+    let mut stream_err: Option<CoreError> = None;
 
     loop {
         let n = tokio::select! {
-            _ = cancel_token.cancelled() => return Err(CoreError::Cancelled),
-            r = data_stream.read(&mut buf) => r.map_err(CoreError::Io)?,
+            _ = cancel_token.cancelled() => {
+                stream_err = Some(CoreError::Cancelled);
+                break;
+            }
+            r = tokio::time::timeout(FTP_STALL_TIMEOUT, data_stream.read(&mut buf)) => {
+                match r {
+                    Ok(Ok(sz)) => sz,
+                    Ok(Err(e)) => {
+                        stream_err = Some(CoreError::Io(e));
+                        break;
+                    }
+                    Err(_) => {
+                        stream_err = Some(CoreError::Ftp("FTP 数据流 15 秒无响应".into()));
+                        break;
+                    }
+                }
+            }
         };
         if n == 0 {
             break;
         }
         limiter.acquire(n).await;
-        disk.write_all_at(offset, Bytes::copy_from_slice(&buf[..n]))
-            .await?;
+        if let Err(io_err) = write_buf.write(offset, &buf[..n]).await {
+            let _ = write_buf.finish().await;
+            return Err(io_err);
+        }
         offset += n as u64;
         downloaded_counter.store(offset, Ordering::Relaxed);
+    }
+
+    write_buf.finish().await?;
+    if let Some(err) = stream_err {
+        return Err(err);
     }
 
     let _ = data_stream.finish().await;

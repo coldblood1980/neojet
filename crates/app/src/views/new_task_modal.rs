@@ -1,5 +1,6 @@
 use crate::store::AppStore;
-use neojet_core::{CreateTaskReq, RequestHeaders};
+use crate::views::bt_select_modal::open_bt_select_dialog;
+use neojet_core::{CreateTaskReq, ProtocolKind, RequestHeaders};
 use neojet_ipc::{BrowserTaskPayload, is_supported_task_target};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -20,6 +21,7 @@ use std::rc::Rc;
 pub struct NewTaskPrefill {
     pub url: Option<String>,
     pub file_name: Option<String>,
+    pub save_dir: Option<PathBuf>,
     pub referer: Option<String>,
     pub cookie: Option<String>,
     pub user_agent: Option<String>,
@@ -40,6 +42,7 @@ impl From<BrowserTaskPayload> for NewTaskPrefill {
         Self {
             url: Some(p.url),
             file_name: p.file_name,
+            save_dir: None,
             referer: p.referer,
             cookie: p.cookie,
             user_agent: p.user_agent,
@@ -145,7 +148,14 @@ pub fn open_new_task_dialog(
         let ua_for_submit = inherited_ua.clone();
         let err_for_submit = error_hint.clone();
 
-        let submit_handler = Rc::new(move |window: &mut Window, cx: &mut App| -> bool {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum SubmitOutcome {
+            StayOpen,
+            CloseNow,
+            SwitchedToBtDialog,
+        }
+
+        let submit_handler = Rc::new(move |window: &mut Window, cx: &mut App| -> SubmitOutcome {
             let raw_url = url_for_submit.read(cx).value().trim().to_string();
             if !is_supported_task_target(&raw_url) {
                 *err_for_submit.borrow_mut() = Some(
@@ -153,7 +163,7 @@ pub fn open_new_task_dialog(
                         .into(),
                 );
                 window.refresh();
-                return false;
+                return SubmitOutcome::StayOpen;
             }
 
             if raw_url.to_ascii_lowercase().ends_with(".torrent")
@@ -165,7 +175,7 @@ pub fn open_new_task_dialog(
                 *err_for_submit.borrow_mut() =
                     Some(format!("未找到本地种子文件: {raw_url}"));
                 window.refresh();
-                return false;
+                return SubmitOutcome::StayOpen;
             }
 
             let mirror_urls = parse_mirror_list(mirrors_for_submit.read(cx).value().as_ref());
@@ -184,14 +194,6 @@ pub fn open_new_task_dialog(
                 }
             };
 
-            let max_threads = threads_for_submit
-                .read(cx)
-                .value()
-                .trim()
-                .parse::<u8>()
-                .unwrap_or(8)
-                .clamp(1, 32);
-
             let referer = {
                 let v = referer_for_submit.read(cx).value().trim().to_string();
                 if v.is_empty() { None } else { Some(v) }
@@ -201,6 +203,29 @@ pub fn open_new_task_dialog(
                 let v = cookie_for_submit.read(cx).value().trim().to_string();
                 if v.is_empty() { None } else { Some(v) }
             };
+
+            if ProtocolKind::detect(&raw_url) == ProtocolKind::BitTorrent {
+                let bt_prefill = NewTaskPrefill {
+                    url: Some(raw_url),
+                    file_name,
+                    save_dir,
+                    referer,
+                    cookie,
+                    user_agent: ua_for_submit.clone().filter(|s| !s.trim().is_empty()),
+                    mirror_urls,
+                };
+                window.close_dialog(cx);
+                open_bt_select_dialog(store_for_submit.clone(), bt_prefill, window, cx);
+                return SubmitOutcome::SwitchedToBtDialog;
+            }
+
+            let max_threads = threads_for_submit
+                .read(cx)
+                .value()
+                .trim()
+                .parse::<u8>()
+                .unwrap_or(8)
+                .clamp(1, 32);
 
             let mut req = CreateTaskReq::new(raw_url);
             req.file_name = file_name;
@@ -215,13 +240,18 @@ pub fn open_new_task_dialog(
             };
 
             store_for_submit.read(cx).submit_new_task(req);
-            true
+            SubmitOutcome::CloseNow
         });
 
         let submit_for_btn = submit_handler.clone();
         let submit_for_ok = submit_handler;
 
-        let url_for_picker = url_input.clone();
+        let store_for_picker = store.clone();
+        let dir_for_picker_handoff = dir_input.clone();
+        let mirrors_for_picker = mirrors_input.clone();
+        let referer_for_picker = referer_input.clone();
+        let cookie_for_picker = cookie_input.clone();
+        let ua_for_picker = inherited_ua.clone();
         let err_for_picker = error_hint.clone();
         let dir_for_picker = dir_input.clone();
 
@@ -251,7 +281,12 @@ pub fn open_new_task_dialog(
                             multiple: false,
                             prompt: Some("选择 .torrent 种子文件".into()),
                         });
-                        let url_entity = url_for_picker.clone();
+                        let store_entity = store_for_picker.clone();
+                        let dir_ent = dir_for_picker_handoff.clone();
+                        let mirrors_ent = mirrors_for_picker.clone();
+                        let referer_ent = referer_for_picker.clone();
+                        let cookie_ent = cookie_for_picker.clone();
+                        let ua_opt = ua_for_picker.clone();
                         let err_cell = err_for_picker.clone();
                         window
                             .spawn(cx, async move |cx| {
@@ -260,9 +295,28 @@ pub fn open_new_task_dialog(
                                         let path_str = p.to_string_lossy().into_owned();
                                         let _ = cx.update(|window, cx| {
                                             *err_cell.borrow_mut() = None;
-                                            url_entity.update(cx, |st, cx| {
-                                                st.set_value(path_str, window, cx);
-                                            });
+                                            let dir_v = dir_ent.read(cx).value().trim().to_string();
+                                            let mirrors_v = parse_mirror_list(
+                                                mirrors_ent.read(cx).value().as_ref(),
+                                            );
+                                            let ref_v =
+                                                referer_ent.read(cx).value().trim().to_string();
+                                            let ck_v =
+                                                cookie_ent.read(cx).value().trim().to_string();
+                                            let bt_prefill = NewTaskPrefill {
+                                                url: Some(path_str),
+                                                file_name: None,
+                                                save_dir: (!dir_v.is_empty())
+                                                    .then(|| PathBuf::from(dir_v)),
+                                                referer: (!ref_v.is_empty()).then_some(ref_v),
+                                                cookie: (!ck_v.is_empty()).then_some(ck_v),
+                                                user_agent: ua_opt
+                                                    .clone()
+                                                    .filter(|s| !s.trim().is_empty()),
+                                                mirror_urls: mirrors_v,
+                                            };
+                                            window.close_dialog(cx);
+                                            open_bt_select_dialog(store_entity, bt_prefill, window, cx);
                                             window.refresh();
                                         });
                                     }
@@ -355,7 +409,7 @@ pub fn open_new_task_dialog(
                     .icon(Icon::new(IconName::Download))
                     .label("立即下载")
                     .on_click(move |_, window, cx| {
-                        if submit_for_btn(window, cx) {
+                        if matches!(submit_for_btn(window, cx), SubmitOutcome::CloseNow) {
                             window.close_dialog(cx);
                         }
                     }),
@@ -365,7 +419,9 @@ pub fn open_new_task_dialog(
             .title("新建下载任务")
             .w(px(580.))
             .centered()
-            .on_ok(move |_, window, cx| submit_for_ok(window, cx))
+            .on_ok(move |_, window, cx| {
+                matches!(submit_for_ok(window, cx), SubmitOutcome::CloseNow)
+            })
             .child(body)
             .footer(footer)
     });

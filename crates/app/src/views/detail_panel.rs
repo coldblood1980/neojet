@@ -385,6 +385,10 @@ fn render_properties_tab(
 
     if task.protocol == ProtocolKind::BitTorrent {
         let peers = rt.and_then(|r| r.connected_peers).unwrap_or(0);
+        let selected_files_txt = match &task.bt_only_files {
+            None => "全部文件".to_string(),
+            Some(list) => format!("已选择 {} 个文件", list.len()),
+        };
         props = props
             .child(prop_row(
                 "InfoHash:",
@@ -392,6 +396,7 @@ fn render_properties_tab(
                 muted,
                 fg,
             ))
+            .child(prop_row("已选文件:", selected_files_txt, muted, fg))
             .child(prop_row(
                 "P2P 统计:",
                 format!(

@@ -1,6 +1,8 @@
 use crate::bt_driver::{
     execute_bt_download, extract_provisional_bt_name, fetch_tracker_subscription_list,
-    BtResolvedMeta, BtSessionManager, SharedBtProgress,
+    inspect_bt_target, is_safe_torrent_relative_path, peek_local_torrent_suggested_name,
+    read_torrent_relative_paths, sanitize_bt_folder_name, BtDownloadOutcome, BtResolvedMeta,
+    BtSessionManager, SharedBtProgress,
 };
 use crate::disk::{
     apply_server_file_time, parse_server_timestamp, sanitize_and_resolve_filename,
@@ -12,8 +14,8 @@ use crate::ed2k_driver::{
 use crate::error::{CoreError, CoreResult};
 use crate::ftp_driver::ParsedFtpTarget;
 use crate::http_driver::{
-    build_http_client, execute_segmented_download, execute_unknown_size_download,
-    plan_initial_segments, probe_task_sources, tokio_util_cancel::CancelToken, ProbeMetadata,
+    execute_segmented_download, execute_unknown_size_download, plan_initial_segments,
+    probe_task_sources, tokio_util_cancel::CancelToken, HttpClientPool, ProbeMetadata,
     SharedSegmentTable,
 };
 use crate::ytdlp_driver::{
@@ -25,8 +27,8 @@ use crate::model::*;
 use crate::protocol::*;
 use crate::storage::Storage;
 use chrono::Utc;
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -48,6 +50,7 @@ pub struct ManagerConfig {
     pub ffmpeg_path: Option<PathBuf>,
     pub app_data_dir: Option<PathBuf>,
     pub use_server_time: bool,
+    pub disk_cache_mb: u32,
 }
 
 impl Default for ManagerConfig {
@@ -65,6 +68,7 @@ impl Default for ManagerConfig {
             ffmpeg_path: None,
             app_data_dir: None,
             use_server_time: false,
+            disk_cache_mb: DEFAULT_DISK_CACHE_MB,
         }
     }
 }
@@ -104,6 +108,13 @@ enum ManagerEnvelope {
         nodes_dat_urls: Vec<String>,
         reply: oneshot::Sender<Ed2kSyncReport>,
     },
+    InspectBtTarget {
+        target: String,
+        headers: RequestHeaders,
+        extra_mirrors: Vec<String>,
+        cancel_token: CancelToken,
+        reply: oneshot::Sender<CoreResult<BtTorrentPreview>>,
+    },
     Internal(InternalOutcome),
 }
 
@@ -121,6 +132,10 @@ enum InternalOutcome {
         bt_info_hash: Option<String>,
         segments: Vec<Segment>,
         progress_src: ProgressSource,
+    },
+    TaskRenamed {
+        task_id: TaskId,
+        new_file_name: String,
     },
     Verifying(TaskId),
     Finished {
@@ -169,6 +184,113 @@ impl ProgressSource {
             }
         }
     }
+
+    fn persisted_snapshot(&self) -> (u64, Vec<Segment>) {
+        match self {
+            Self::Segmented(table) => table.persisted_snapshot(),
+            Self::Ed2k { table, .. } => table.persisted_snapshot(),
+            other => other.current_snapshot(),
+        }
+    }
+}
+
+const SPEED_WINDOW: Duration = Duration::from_secs(3);
+const SPEED_MIN_SPAN: Duration = Duration::from_millis(200);
+const SPEED_DISPLAY_INTERVAL: Duration = Duration::from_millis(400);
+const ETA_DISPLAY_INTERVAL: Duration = Duration::from_millis(500);
+
+/// 3 秒滑动时间窗平滑测速器（对标 IDM / qBittorrent）：
+/// - 保留窗口起点前最近一个锚点样本，使时间分母稳定保持在 ~3s；
+/// - 经 0.30/0.70 二阶平滑后按 400ms 更新展示速度、500ms 更新 ETA，彻底消除短窗跳变。
+struct SlidingSpeedEstimator {
+    samples: VecDeque<(Instant, u64)>,
+    smoothed_bps: f64,
+    displayed_bps: u64,
+    last_display_at: Option<Instant>,
+    eta_bps: u64,
+    last_eta_at: Option<Instant>,
+}
+
+impl SlidingSpeedEstimator {
+    fn new(now: Instant, initial_bytes: u64) -> Self {
+        let mut samples = VecDeque::with_capacity(36);
+        samples.push_back((now, initial_bytes));
+        Self {
+            samples,
+            smoothed_bps: 0.0,
+            displayed_bps: 0,
+            last_display_at: None,
+            eta_bps: 0,
+            last_eta_at: None,
+        }
+    }
+
+    fn reset(&mut self, now: Instant, bytes: u64) {
+        self.samples.clear();
+        self.samples.push_back((now, bytes));
+        self.smoothed_bps = 0.0;
+        self.displayed_bps = 0;
+        self.last_display_at = None;
+        self.eta_bps = 0;
+        self.last_eta_at = None;
+    }
+
+    fn record_at(&mut self, now: Instant, total_bytes: u64) -> (u64, u64) {
+        if self.samples.back().is_some_and(|&(_, prev)| total_bytes < prev) {
+            self.reset(now, total_bytes);
+            return (0, 0);
+        }
+
+        if let Some(last) = self.samples.back_mut() {
+            if last.0 == now {
+                last.1 = total_bytes;
+            } else {
+                self.samples.push_back((now, total_bytes));
+            }
+        } else {
+            self.samples.push_back((now, total_bytes));
+        }
+
+        while self.samples.len() >= 2
+            && now.saturating_duration_since(self.samples[1].0) >= SPEED_WINDOW
+        {
+            self.samples.pop_front();
+        }
+
+        if self.samples.len() >= 2 {
+            let (t0, b0) = self.samples[0];
+            let span = now.saturating_duration_since(t0);
+            if span >= SPEED_MIN_SPAN {
+                let raw_bps = total_bytes.saturating_sub(b0) as f64 / span.as_secs_f64();
+                if self.smoothed_bps <= 1.0 {
+                    self.smoothed_bps = raw_bps;
+                } else {
+                    self.smoothed_bps = 0.30 * raw_bps + 0.70 * self.smoothed_bps;
+                }
+            }
+        }
+
+        let target = self.smoothed_bps.max(0.0).round() as u64;
+        let should_update_display = (self.displayed_bps == 0 && target > 0)
+            || self
+                .last_display_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= SPEED_DISPLAY_INTERVAL);
+        if should_update_display {
+            self.displayed_bps = target;
+            self.last_display_at = Some(now);
+        }
+
+        let should_update_eta = (self.eta_bps == 0 && target > 0)
+            || self
+                .last_eta_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= ETA_DISPLAY_INTERVAL);
+        if should_update_eta {
+            self.eta_bps = target;
+            self.last_eta_at = Some(now);
+        }
+
+        (self.displayed_bps, self.eta_bps)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -183,9 +305,7 @@ struct ActiveRuntime {
     limiter: HierarchicalLimiter,
     progress_src: ProgressSource,
     stop_intent: Option<StopIntent>,
-    last_sampled_bytes: u64,
-    last_sampled_at: Instant,
-    ema_speed_bps: f64,
+    speed_estimator: SlidingSpeedEstimator,
     transfer_started_at: Option<Instant>,
 }
 
@@ -206,11 +326,12 @@ impl ActiveRuntime {
 
 pub struct DownloadManager {
     storage: Storage,
-    client: reqwest::Client,
+    client_pool: HttpClientPool,
     bt_mgr: BtSessionManager,
     config: ManagerConfig,
     global_limiter: Arc<RateLimiter>,
     use_server_time_flag: Arc<AtomicBool>,
+    disk_cache_mb: Arc<AtomicU32>,
     tasks: HashMap<TaskId, DownloadTask>,
     active: HashMap<TaskId, ActiveRuntime>,
     event_tx: UnboundedSender<EngineEvent>,
@@ -326,17 +447,47 @@ impl EngineHandle {
         rx.await
             .map_err(|_| CoreError::Internal("下载引擎未响应".into()))
     }
+
+    pub async fn inspect_bt_target(
+        &self,
+        target: String,
+        headers: RequestHeaders,
+        extra_mirrors: Vec<String>,
+        cancel_token: CancelToken,
+    ) -> CoreResult<BtTorrentPreview> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ManagerEnvelope::InspectBtTarget {
+                target,
+                headers,
+                extra_mirrors,
+                cancel_token,
+                reply: tx,
+            })
+            .map_err(|_| CoreError::Internal("下载引擎已关闭".into()))?;
+        rx.await
+            .map_err(|_| CoreError::Internal("下载引擎未响应".into()))?
+    }
 }
 
 impl DownloadManager {
+    fn torrents_cache_dir(&self) -> PathBuf {
+        self.config
+            .app_data_dir
+            .as_ref()
+            .map(|d| d.join("torrents"))
+            .or_else(|| self.config.bt_session_dir.as_ref().map(|d| d.join("torrents")))
+            .or_else(|| self.config.default_save_dir.as_ref().map(|d| d.join(".bt_torrents")))
+            .unwrap_or_else(|| std::env::temp_dir().join("neojet_bt_torrents"))
+    }
     /// 在当前 Tokio 运行时中启动后台管理器协程，返回控制句柄与事件流接收端
     pub fn spawn(
         storage: Storage,
         config: ManagerConfig,
     ) -> CoreResult<(EngineHandle, UnboundedReceiver<EngineEvent>)> {
-        let client = build_http_client(&config.proxy).or_else(|e| {
-            tracing::warn!("初始化代理客户端失败 ({e})，回退直连模式");
-            build_http_client(&ProxySettings::no_proxy())
+        let client_pool = HttpClientPool::new(&config.proxy).or_else(|e| {
+            tracing::warn!("初始化代理客户端池失败 ({e})，回退直连模式");
+            HttpClientPool::new(&ProxySettings::no_proxy())
         })?;
         let existing_tasks = storage.list_tasks()?;
         let mut tasks_map = HashMap::with_capacity(existing_tasks.len());
@@ -348,6 +499,11 @@ impl DownloadManager {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let global_limiter = Arc::new(RateLimiter::new(config.global_speed_limit_bps));
         let use_server_time_flag = Arc::new(AtomicBool::new(config.use_server_time));
+        let disk_cache_mb = Arc::new(AtomicU32::new(
+            config
+                .disk_cache_mb
+                .clamp(MIN_DISK_CACHE_MB, MAX_DISK_CACHE_MB),
+        ));
         let bt_dir = config
             .bt_session_dir
             .clone()
@@ -362,11 +518,12 @@ impl DownloadManager {
 
         let mgr = Self {
             storage,
-            client,
+            client_pool,
             bt_mgr,
             config,
             global_limiter,
             use_server_time_flag,
+            disk_cache_mb,
             tasks: tasks_map,
             active: HashMap::new(),
             event_tx,
@@ -421,7 +578,7 @@ impl DownloadManager {
                             });
                         }
                         ManagerEnvelope::InstallYtDlp(reply) => {
-                            let client = self.client.clone();
+                            let client = self.client_pool.primary().clone();
                             let bin_dir = self
                                 .config
                                 .app_data_dir
@@ -487,14 +644,14 @@ impl DownloadManager {
                                 let _ = reply.send(Err(CoreError::TaskNotFound(id)));
                                 continue;
                             };
-                            let client = self.client.clone();
+                            let client = self.client_pool.primary().clone();
                             tokio::spawn(async move {
                                 let res = check_task_update_async(&client, &task).await;
                                 let _ = reply.send(res);
                             });
                         }
                         ManagerEnvelope::FetchTrackerSubscription { url, reply } => {
-                            let client = self.client.clone();
+                            let client = self.client_pool.primary().clone();
                             tokio::spawn(async move {
                                 let res = fetch_tracker_subscription_list(&client, &url).await;
                                 let _ = reply.send(res);
@@ -505,7 +662,7 @@ impl DownloadManager {
                             nodes_dat_urls,
                             reply,
                         } => {
-                            let client = self.client.clone();
+                            let client = self.client_pool.primary().clone();
                             tokio::spawn(async move {
                                 let report = sync_ed2k_remote_sources(
                                     &client,
@@ -514,6 +671,30 @@ impl DownloadManager {
                                 )
                                 .await;
                                 let _ = reply.send(report);
+                            });
+                        }
+                        ManagerEnvelope::InspectBtTarget {
+                            target,
+                            headers,
+                            extra_mirrors,
+                            cancel_token,
+                            reply,
+                        } => {
+                            let bt_mgr = self.bt_mgr.clone();
+                            let client = self.client_pool.primary().clone();
+                            let cache_dir = self.torrents_cache_dir();
+                            tokio::spawn(async move {
+                                let res = inspect_bt_target(
+                                    bt_mgr,
+                                    client,
+                                    target,
+                                    headers,
+                                    extra_mirrors,
+                                    cache_dir,
+                                    cancel_token,
+                                )
+                                .await;
+                                let _ = reply.send(res);
                             });
                         }
                         ManagerEnvelope::Internal(outcome) => self.handle_internal_outcome(outcome),
@@ -569,6 +750,11 @@ impl DownloadManager {
                 self.config.global_speed_limit_bps = limit;
                 self.global_limiter.set_limit(limit);
             }
+            UiCommand::UpdateDiskCacheMb(mb) => {
+                let clamped = mb.clamp(MIN_DISK_CACHE_MB, MAX_DISK_CACHE_MB);
+                self.config.disk_cache_mb = clamped;
+                self.disk_cache_mb.store(clamped, Ordering::Relaxed);
+            }
             UiCommand::UpdateTaskSpeedLimit { id, limit_bps } => {
                 if let Some(task) = self.tasks.get_mut(&id) {
                     task.speed_limit_bps = limit_bps;
@@ -591,9 +777,9 @@ impl DownloadManager {
                 self.use_server_time_flag.store(enabled, Ordering::Relaxed);
             }
             UiCommand::UpdateProxySettings(proxy) => {
-                match build_http_client(&proxy) {
-                    Ok(new_client) => {
-                        self.client = new_client;
+                match HttpClientPool::new(&proxy) {
+                    Ok(new_pool) => {
+                        self.client_pool = new_pool;
                         self.bt_mgr.update_socks_proxy(proxy.bt_socks5_proxy_url());
                         self.config.proxy = proxy;
                     }
@@ -662,11 +848,16 @@ impl DownloadManager {
         };
         let mut ed2k_meta: Option<(u64, String)> = None;
         let provisional_name = match protocol {
-            ProtocolKind::BitTorrent => req
-                .file_name
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| extract_provisional_bt_name(&trimmed_url)),
+            ProtocolKind::BitTorrent => {
+                if req.bt_only_files.as_ref().is_some_and(|v| v.is_empty()) {
+                    return Err(CoreError::BitTorrent("请至少选择一个要下载的文件".into()));
+                }
+                req.file_name
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| peek_local_torrent_suggested_name(&trimmed_url))
+                    .unwrap_or_else(|| extract_provisional_bt_name(&trimmed_url))
+            }
             ProtocolKind::Ed2k => {
                 let parsed_ed2k = ParsedEd2kLink::parse(&trimmed_url)?;
                 ed2k_meta = Some((parsed_ed2k.file_size, parsed_ed2k.file_hash_hex.clone()));
@@ -746,18 +937,20 @@ impl DownloadManager {
             .unwrap_or(matched_cat.default_save_dir);
 
         let safe_name = if protocol == ProtocolKind::BitTorrent {
-            provisional_name
-                .chars()
-                .map(|c| {
-                    if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
-                        '_'
-                    } else {
-                        c
-                    }
-                })
-                .collect::<String>()
+            let base = sanitize_bt_folder_name(&provisional_name);
+            resolve_bt_folder_name_avoiding_file_collision(&save_dir, &base)
         } else {
             sanitize_and_resolve_filename(&save_dir, &provisional_name)
+        };
+
+        let bt_only_files = if protocol == ProtocolKind::BitTorrent {
+            req.bt_only_files.take().map(|mut idxs| {
+                idxs.sort_unstable();
+                idxs.dedup();
+                idxs
+            })
+        } else {
+            None
         };
 
         let initial_status = if req.start_immediately {
@@ -804,6 +997,7 @@ impl DownloadManager {
             bt_info_hash: initial_bt_hash,
             uploaded_size: 0,
             elapsed_ms: 0,
+            bt_only_files,
         };
 
         self.storage.upsert_task(&task)?;
@@ -857,8 +1051,10 @@ impl DownloadManager {
     }
 
     fn finalize_redownload_task(&mut self, id: TaskId) {
+        let boundary_dir = self.torrents_cache_dir().join("boundary").join(id.to_string());
         let found = if let Some(task) = self.tasks.get_mut(&id) {
             let _ = std::fs::remove_file(task.temp_path());
+            let _ = std::fs::remove_dir_all(&boundary_dir);
             let target = task.target_path();
             if target.is_dir() && task.protocol == ProtocolKind::BitTorrent {
                 let _ = std::fs::remove_dir_all(&target);
@@ -962,8 +1158,10 @@ impl DownloadManager {
 
     fn finalize_remove_task(&mut self, id: TaskId, delete_file: bool) {
         if let Some(task) = self.tasks.remove(&id) {
+            let cache_dir = self.torrents_cache_dir();
+            let _ = std::fs::remove_dir_all(cache_dir.join("boundary").join(id.to_string()));
             if delete_file {
-                delete_task_disk_files(&task);
+                delete_task_disk_files(&task, Some(&cache_dir));
             }
             let _ = self.storage.delete_task(id);
             let _ = self.event_tx.send(EngineEvent::TaskRemoved(id));
@@ -1010,15 +1208,18 @@ impl DownloadManager {
                 limiter: limiter.clone(),
                 progress_src: ProgressSource::None,
                 stop_intent: None,
-                last_sampled_bytes: task_snapshot.downloaded_size,
-                last_sampled_at: Instant::now(),
-                ema_speed_bps: 0.0,
+                speed_estimator: SlidingSpeedEstimator::new(
+                    Instant::now(),
+                    task_snapshot.downloaded_size,
+                ),
                 transfer_started_at: None,
             },
         );
 
-        let client = self.client.clone();
+        let client_pool = self.client_pool.clone();
+        let disk_cache_mb = self.disk_cache_mb.load(Ordering::Relaxed);
         let bt_mgr = self.bt_mgr.clone();
+        let torrents_cache_dir = self.torrents_cache_dir();
         let storage = self.storage.clone();
         let event_tx = self.event_tx.clone();
         let self_tx = self.self_tx.clone();
@@ -1046,6 +1247,9 @@ impl DownloadManager {
             if task_snapshot.protocol == ProtocolKind::BitTorrent {
                 run_bt_task_lifecycle(
                     bt_mgr,
+                    client_pool.primary().clone(),
+                    torrents_cache_dir,
+                    disk_cache_mb,
                     task_snapshot,
                     cancel_token,
                     event_tx,
@@ -1054,10 +1258,11 @@ impl DownloadManager {
                 .await;
             } else if task_snapshot.protocol == ProtocolKind::Ed2k {
                 run_ed2k_task_lifecycle(
-                    client,
+                    client_pool.primary().clone(),
                     storage,
                     task_snapshot,
                     limiter,
+                    disk_cache_mb,
                     proxy.bt_socks5_proxy_url(),
                     ed2k_config,
                     use_server_time_flag,
@@ -1083,10 +1288,11 @@ impl DownloadManager {
                 .await;
             } else {
                 run_task_lifecycle(
-                    client,
+                    client_pool,
                     storage,
                     task_snapshot,
                     limiter,
+                    disk_cache_mb,
                     use_server_time_flag,
                     cancel_token,
                     event_tx,
@@ -1122,8 +1328,7 @@ impl DownloadManager {
                 let mut reset_elapsed = false;
                 if let Some(rt) = self.active.get_mut(&task_id) {
                     rt.progress_src = progress_src;
-                    rt.last_sampled_bytes = downloaded;
-                    rt.last_sampled_at = Instant::now();
+                    rt.speed_estimator.reset(Instant::now(), downloaded);
                     if rt.transfer_started_at.is_none() {
                         rt.transfer_started_at = Some(Instant::now());
                         reset_elapsed = downloaded == 0;
@@ -1150,6 +1355,16 @@ impl DownloadManager {
                     if !segments.is_empty() {
                         let _ = self.storage.save_segments(task_id, downloaded, &segments);
                     }
+                    let _ = self.event_tx.send(EngineEvent::TaskUpdated(task.clone()));
+                }
+            }
+            InternalOutcome::TaskRenamed {
+                task_id,
+                new_file_name,
+            } => {
+                if let Some(task) = self.tasks.get_mut(&task_id) {
+                    task.file_name = new_file_name;
+                    let _ = self.storage.upsert_task(task);
                     let _ = self.event_tx.send(EngineEvent::TaskUpdated(task.clone()));
                 }
             }
@@ -1267,74 +1482,53 @@ impl DownloadManager {
         let mut snapshots = Vec::with_capacity(self.active.len());
 
         for (&task_id, rt) in &mut self.active {
-            let (downloaded, segments, bt_extra, yt_extra) = match &rt.progress_src {
-                ProgressSource::BitTorrent(bt) => {
-                    let s = bt.snapshot();
-                    (
-                        s.downloaded_bytes,
-                        s.segments,
-                        Some((
-                            s.download_speed_bps,
-                            s.upload_speed_bps,
-                            s.connected_peers,
-                            s.total_bytes,
-                            s.uploaded_bytes,
-                        )),
-                        None,
-                    )
-                }
-                ProgressSource::YtDlp(yt) => {
-                    let s = yt.snapshot();
-                    if let Some(task) = self.tasks.get_mut(&task_id) {
-                        if s.total_bytes.is_some() {
-                            task.total_size = s.total_bytes;
-                        }
+            let (downloaded, speed_sample_bytes, segments, bt_extra, yt_extra) =
+                match &rt.progress_src {
+                    ProgressSource::BitTorrent(bt) => {
+                        let s = bt.snapshot();
+                        (
+                            s.downloaded_bytes,
+                            s.wire_fetched_bytes.max(s.downloaded_bytes),
+                            s.segments,
+                            Some((s.upload_speed_bps, s.connected_peers, s.total_bytes, s.uploaded_bytes)),
+                            None,
+                        )
                     }
-                    (
-                        s.downloaded_bytes,
-                        s.segments,
-                        None,
-                        Some((s.speed_bps, s.eta_seconds)),
-                    )
-                }
-                ProgressSource::Ed2k {
-                    table,
-                    connected_peers,
-                } => {
-                    let (dl, segs) = table.snapshot();
-                    let peers = connected_peers.load(Ordering::Relaxed);
-                    (dl, segs, Some((0, 0, peers, None, 0)), None)
-                }
-                other => {
-                    let (dl, segs) = other.current_snapshot();
-                    (dl, segs, None, None)
-                }
-            };
+                    ProgressSource::YtDlp(yt) => {
+                        let s = yt.snapshot();
+                        if let Some(task) = self.tasks.get_mut(&task_id) {
+                            if s.total_bytes.is_some() {
+                                task.total_size = s.total_bytes;
+                            }
+                        }
+                        (
+                            s.downloaded_bytes,
+                            s.downloaded_bytes,
+                            s.segments,
+                            None,
+                            Some((s.speed_bps, s.eta_seconds)),
+                        )
+                    }
+                    ProgressSource::Ed2k {
+                        table,
+                        connected_peers,
+                    } => {
+                        let (dl, segs) = table.snapshot();
+                        let peers = connected_peers.load(Ordering::Relaxed);
+                        (dl, dl, segs, Some((0, peers, None, 0)), None)
+                    }
+                    other => {
+                        let (dl, segs) = other.current_snapshot();
+                        (dl, dl, segs, None, None)
+                    }
+                };
 
-            let dt = now
-                .saturating_duration_since(rt.last_sampled_at)
-                .as_secs_f64();
-
-            if dt >= 0.05 {
-                let delta_bytes = downloaded.saturating_sub(rt.last_sampled_bytes);
-                let instant_bps = delta_bytes as f64 / dt;
-                if rt.ema_speed_bps <= 1.0 {
-                    rt.ema_speed_bps = instant_bps;
-                } else {
-                    rt.ema_speed_bps = 0.3 * instant_bps + 0.7 * rt.ema_speed_bps;
-                }
-                rt.last_sampled_bytes = downloaded;
-                rt.last_sampled_at = now;
-            }
-
-            let mut speed_bps = rt.ema_speed_bps.max(0.0) as u64;
+            let (smoothed_bps, eta_bps) = rt.speed_estimator.record_at(now, speed_sample_bytes);
+            let mut speed_bps = smoothed_bps;
             let mut upload_speed_bps = 0u64;
             let mut connected_peers = None;
 
-            if let Some((bt_dl_bps, bt_ul_bps, peers, bt_total, uploaded_total)) = bt_extra {
-                if bt_dl_bps > speed_bps {
-                    speed_bps = bt_dl_bps;
-                }
+            if let Some((bt_ul_bps, peers, bt_total, uploaded_total)) = bt_extra {
                 upload_speed_bps = bt_ul_bps;
                 connected_peers = Some(peers);
                 if let Some(task) = self.tasks.get_mut(&task_id) {
@@ -1345,8 +1539,6 @@ impl DownloadManager {
                 }
             }
 
-            global_bps = global_bps.saturating_add(speed_bps);
-
             let total_size = self.tasks.get(&task_id).and_then(|t| t.total_size);
             if let Some(task) = self.tasks.get_mut(&task_id) {
                 task.downloaded_size = downloaded;
@@ -1355,21 +1547,21 @@ impl DownloadManager {
             let eta_seconds = if let Some((yt_speed, yt_eta)) = yt_extra {
                 if yt_speed > 0 {
                     speed_bps = yt_speed;
-                    global_bps = global_bps.saturating_sub(rt.ema_speed_bps.max(0.0) as u64);
-                    global_bps = global_bps.saturating_add(yt_speed);
                 }
-                yt_eta.or_else(|| match (total_size, speed_bps > 0) {
-                    (Some(total), true) if total > downloaded => Some((total - downloaded) / speed_bps),
+                yt_eta.or_else(|| match (total_size, eta_bps > 0) {
+                    (Some(total), true) if total > downloaded => Some((total - downloaded) / eta_bps),
                     (Some(_), true) => Some(0),
                     _ => None,
                 })
             } else {
-                match (total_size, speed_bps > 0) {
-                    (Some(total), true) if total > downloaded => Some((total - downloaded) / speed_bps),
+                match (total_size, eta_bps > 0) {
+                    (Some(total), true) if total > downloaded => Some((total - downloaded) / eta_bps),
                     (Some(_), true) => Some(0),
                     _ => None,
                 }
             };
+
+            global_bps = global_bps.saturating_add(speed_bps);
 
             snapshots.push(TaskProgressRuntime {
                 task_id,
@@ -1391,7 +1583,7 @@ impl DownloadManager {
 
     fn flush_active_segments_to_db(&self) {
         for (&task_id, rt) in &self.active {
-            let (downloaded, segs) = rt.progress_src.current_snapshot();
+            let (downloaded, segs) = rt.progress_src.persisted_snapshot();
             if !segs.is_empty() {
                 let _ = self.storage.save_segments(task_id, downloaded, &segs);
             }
@@ -1403,7 +1595,7 @@ impl DownloadManager {
             rt.stop_intent = Some(StopIntent::Pause);
             rt.cancel_token.cancel();
             let added_ms = rt.settle_transfer_elapsed_ms(false);
-            let (downloaded, segs) = rt.progress_src.current_snapshot();
+            let (downloaded, segs) = rt.progress_src.persisted_snapshot();
             if !segs.is_empty() {
                 let _ = self.storage.save_segments(task_id, downloaded, &segs);
             }
@@ -1419,8 +1611,12 @@ impl DownloadManager {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_bt_task_lifecycle(
     bt_mgr: BtSessionManager,
+    client: reqwest::Client,
+    torrents_cache_dir: PathBuf,
+    disk_cache_mb: u32,
     task: DownloadTask,
     cancel_token: CancelToken,
     event_tx: UnboundedSender<EngineEvent>,
@@ -1433,6 +1629,9 @@ async fn run_bt_task_lifecycle(
 
     let res = execute_bt_download(
         bt_mgr,
+        client,
+        torrents_cache_dir,
+        disk_cache_mb,
         task.clone(),
         Arc::clone(&bt_progress),
         event_tx,
@@ -1458,9 +1657,23 @@ async fn run_bt_task_lifecycle(
     .await;
 
     match res {
-        Ok(final_size) => {
+        Ok(BtDownloadOutcome {
+            final_size,
+            final_folder_name,
+            single_selected_file,
+        }) => {
+            if final_folder_name != task.file_name {
+                let _ = self_tx.send(ManagerEnvelope::Internal(InternalOutcome::TaskRenamed {
+                    task_id: task.id,
+                    new_file_name: final_folder_name.clone(),
+                }));
+            }
             if let Some((algo, expected_hex)) = &task.expected_checksum {
-                let target_file = task.target_path();
+                let folder_path = task.save_dir.join(&final_folder_name);
+                let target_file = single_selected_file
+                    .filter(|rel| is_safe_torrent_relative_path(rel))
+                    .map(|rel| folder_path.join(rel))
+                    .unwrap_or(folder_path);
                 if target_file.is_file() {
                     let _ = self_tx.send(ManagerEnvelope::Internal(InternalOutcome::Verifying(
                         task.id,
@@ -1508,6 +1721,7 @@ async fn run_ed2k_task_lifecycle(
     storage: Storage,
     mut task: DownloadTask,
     limiter: HierarchicalLimiter,
+    disk_cache_mb: u32,
     socks_proxy: Option<String>,
     ed2k_config: Option<Ed2kRuntimeConfig>,
     use_server_time_flag: Arc<AtomicBool>,
@@ -1585,6 +1799,7 @@ async fn run_ed2k_task_lifecycle(
             Arc::clone(&seg_table),
             disk,
             limiter,
+            disk_cache_mb,
             socks_proxy,
             ed2k_config,
             connected_peers,
@@ -1594,7 +1809,7 @@ async fn run_ed2k_task_lifecycle(
         .await;
 
         if let Err(err) = dl_res {
-            let snap = seg_table.snapshot();
+            let snap = seg_table.persisted_snapshot();
             let reason = match err {
                 CoreError::Cancelled => StopReason::Paused,
                 other => StopReason::Failed(other.to_string()),
@@ -1747,15 +1962,17 @@ async fn run_ytdlp_task_lifecycle(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_task_lifecycle(
-    client: reqwest::Client,
+    client_pool: HttpClientPool,
     storage: Storage,
     mut task: DownloadTask,
     limiter: HierarchicalLimiter,
+    disk_cache_mb: u32,
     use_server_time_flag: Arc<AtomicBool>,
     cancel_token: CancelToken,
     event_tx: UnboundedSender<EngineEvent>,
     self_tx: UnboundedSender<ManagerEnvelope>,
 ) {
+    let client = client_pool.primary();
     let existing_segments = storage.load_segments(task.id).unwrap_or_default();
     let is_resuming = !existing_segments.is_empty() && task.temp_path().exists();
 
@@ -1768,7 +1985,7 @@ async fn run_task_lifecycle(
             }));
             return;
         }
-        res = probe_task_sources(&client, &task.url, &task.mirror_urls, &task.headers) => {
+        res = probe_task_sources(client, &task.url, &task.mirror_urls, &task.headers) => {
             match res {
                 Ok(p) => p,
                 Err(e) => {
@@ -1864,18 +2081,19 @@ async fn run_task_lifecycle(
 
         if total_size > 0 {
             let dl_res = execute_segmented_download(
-                client,
+                client_pool,
                 task.clone(),
                 Arc::clone(&seg_table),
                 disk,
                 limiter,
+                disk_cache_mb,
                 event_tx.clone(),
                 cancel_token,
             )
             .await;
 
             if let Err(err) = dl_res {
-                let snap = seg_table.snapshot();
+                let snap = seg_table.persisted_snapshot();
                 let reason = match err {
                     CoreError::Cancelled => StopReason::Paused,
                     other => StopReason::Failed(other.to_string()),
@@ -1936,8 +2154,16 @@ async fn run_task_lifecycle(
             progress_src: ProgressSource::UnknownSize(Arc::clone(&counter)),
         }));
 
-        match execute_unknown_size_download(client, task.clone(), counter, disk, limiter, cancel_token)
-            .await
+        match execute_unknown_size_download(
+            client_pool.primary().clone(),
+            task.clone(),
+            counter,
+            disk,
+            limiter,
+            disk_cache_mb,
+            cancel_token,
+        )
+        .await
         {
             Ok(final_bytes) => {
                 finalize_verification_and_rename(
@@ -2155,14 +2381,90 @@ fn evaluate_probe_update(task: &DownloadTask, probe: &ProbeMetadata) -> TaskUpda
     }
 }
 
-fn collect_task_disk_targets(task: &DownloadTask) -> Vec<(PathBuf, bool)> {
+fn resolve_bt_folder_name_avoiding_file_collision(save_dir: &Path, base: &str) -> String {
+    if !save_dir.join(base).is_file() {
+        return base.to_string();
+    }
+    for n in 1..=999 {
+        let candidate = format!("{base} ({n})");
+        if !save_dir.join(&candidate).is_file() {
+            return candidate;
+        }
+    }
+    format!("{base}_{}", Utc::now().timestamp())
+}
+
+fn collect_task_disk_targets(
+    task: &DownloadTask,
+    torrents_cache_dir: Option<&Path>,
+) -> (Vec<(PathBuf, bool)>, Vec<PathBuf>) {
     let mut targets: Vec<(PathBuf, bool)> = Vec::new();
+    let mut empty_dirs_to_prune: Vec<PathBuf> = Vec::new();
     let temp = task.temp_path();
     targets.push((temp, false));
 
     let target = task.target_path();
+    let target_exists = target.exists();
     let target_is_dir = target.is_dir();
     targets.push((target, target_is_dir));
+
+    // 兼容历史旧版 (<= v0.3.0) 将多文件 BT 散落写入 save_dir 根目录的任务：
+    // 若专属文件夹 target_path() 不存在，则尝试解析原 .torrent 或缓存元数据清理散落文件与空子目录
+    if task.protocol == ProtocolKind::BitTorrent && !target_exists {
+        let mut candidate_torrents: Vec<PathBuf> = Vec::new();
+        let raw_url = task.url.trim();
+        let lower_url = raw_url.to_ascii_lowercase();
+        if lower_url.starts_with("file://") {
+            if let Ok(u) = url::Url::parse(raw_url) {
+                if let Ok(p) = u.to_file_path() {
+                    candidate_torrents.push(p);
+                }
+            }
+        } else if !lower_url.starts_with("magnet:")
+            && !lower_url.starts_with("http://")
+            && !lower_url.starts_with("https://")
+            && lower_url.ends_with(".torrent")
+        {
+            candidate_torrents.push(PathBuf::from(raw_url.trim_matches('"')));
+        }
+        if let (Some(cache_dir), Some(hash)) = (torrents_cache_dir, task.bt_info_hash.as_deref()) {
+            let clean_hash: String = hash
+                .chars()
+                .filter(|c| c.is_ascii_hexdigit())
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if clean_hash.len() == 40 {
+                candidate_torrents.push(cache_dir.join(format!("{clean_hash}.torrent")));
+            }
+        }
+
+        for torrent_path in candidate_torrents {
+            if let Some(rel_paths) = read_torrent_relative_paths(&torrent_path) {
+                for rel in rel_paths {
+                    let full = task.save_dir.join(&rel);
+                    let temp_full = crate::bt_driver::bt_temp_file_path(&full);
+                    if !targets.iter().any(|(p, _)| p == &full) {
+                        targets.push((full, false));
+                    }
+                    if !targets.iter().any(|(p, _)| p == &temp_full) {
+                        targets.push((temp_full, false));
+                    }
+                    let mut cur = rel.parent();
+                    while let Some(p) = cur {
+                        if p.as_os_str().is_empty() {
+                            break;
+                        }
+                        let dir_full = task.save_dir.join(p);
+                        if !empty_dirs_to_prune.contains(&dir_full) {
+                            empty_dirs_to_prune.push(dir_full);
+                        }
+                        cur = p.parent();
+                    }
+                }
+                break;
+            }
+        }
+    }
 
     if task.protocol == ProtocolKind::YtDlp {
         let stem = sanitize_ytdlp_stem(&task.file_name);
@@ -2197,7 +2499,21 @@ fn collect_task_disk_targets(task: &DownloadTask) -> Vec<(PathBuf, bool)> {
         }
     }
 
-    targets
+    empty_dirs_to_prune.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    (targets, empty_dirs_to_prune)
+}
+
+fn prune_empty_dirs_safely(dirs: &[PathBuf], stop_at: &Path) {
+    for d in dirs {
+        if d == stop_at || !d.starts_with(stop_at) || !d.is_dir() {
+            continue;
+        }
+        if let Ok(mut entries) = std::fs::read_dir(d) {
+            if entries.next().is_none() {
+                let _ = std::fs::remove_dir(d);
+            }
+        }
+    }
 }
 
 fn try_remove_path(path: &PathBuf, is_dir: bool) -> Result<(), std::io::Error> {
@@ -2208,9 +2524,11 @@ fn try_remove_path(path: &PathBuf, is_dir: bool) -> Result<(), std::io::Error> {
     }
 }
 
-fn delete_task_disk_files(task: &DownloadTask) {
+fn delete_task_disk_files(task: &DownloadTask, torrents_cache_dir: Option<&Path>) {
+    let (targets, empty_dirs) = collect_task_disk_targets(task, torrents_cache_dir);
+    let save_dir = task.save_dir.clone();
     let mut pending_retry: Vec<(PathBuf, bool)> = Vec::new();
-    for (path, is_dir) in collect_task_disk_targets(task) {
+    for (path, is_dir) in targets {
         match try_remove_path(&path, is_dir) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -2223,26 +2541,32 @@ fn delete_task_disk_files(task: &DownloadTask) {
             }
         }
     }
+    prune_empty_dirs_safely(&empty_dirs, &save_dir);
 
     if !pending_retry.is_empty() {
         tokio::spawn(async move {
-            for attempt in 1..=5 {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+            let backoffs_ms = [50u64, 100, 150, 250, 400, 600, 900, 1200];
+            for (idx, delay) in backoffs_ms.iter().enumerate() {
+                tokio::time::sleep(Duration::from_millis(*delay)).await;
                 let mut still_pending = Vec::new();
                 for (path, is_dir) in pending_retry {
                     match try_remove_path(&path, is_dir) {
                         Ok(()) => {}
                         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                         Err(err) => {
-                            if attempt == 5 {
+                            if idx + 1 == backoffs_ms.len() {
                                 tracing::warn!(
-                                    "彻底删除任务磁盘文件重试 5 次后仍失败 ({}): {err}",
+                                    "彻底删除任务磁盘文件重试 {} 次后仍失败 ({}): {err}",
+                                    backoffs_ms.len(),
                                     path.display()
                                 );
                             }
                             still_pending.push((path, is_dir));
                         }
                     }
+                }
+                if !empty_dirs.is_empty() {
+                    prune_empty_dirs_safely(&empty_dirs, &save_dir);
                 }
                 if still_pending.is_empty() {
                     break;
@@ -2302,9 +2626,10 @@ mod tests {
             bt_info_hash: None,
             uploaded_size: 0,
             elapsed_ms: 0,
+            bt_only_files: None,
         };
 
-        delete_task_disk_files(&task);
+        delete_task_disk_files(&task, None);
 
         for f in files_to_remove {
             assert!(
@@ -2318,5 +2643,40 @@ mod tests {
                 "无关文件绝不应被误删: {f}"
             );
         }
+    }
+
+    #[test]
+    fn test_sliding_speed_estimator_smooths_bursty_piece_steps() {
+        let t0 = Instant::now();
+        let mut est = SlidingSpeedEstimator::new(t0, 0);
+
+        // 模拟真实平均速率 2 MB/s，但每次都在第 0/1/2 秒一次性跳跃 2 MB（类似 BT 整块校验步进）
+        let mut total: u64 = 0;
+        let mut max_displayed: u64 = 0;
+        for step in 1..=50 {
+            let now = t0 + Duration::from_millis(step * 100);
+            if step % 10 == 0 {
+                total += 2 * 1024 * 1024;
+            }
+            let (disp, _) = est.record_at(now, total);
+            if disp > max_displayed {
+                max_displayed = disp;
+            }
+        }
+
+        // 若用旧的 100ms 微分算法，峰值会飙到 20 MB/s；3 秒滑窗后最高值应稳态收敛在 2 MB/s 附近
+        assert!(
+            max_displayed <= 4 * 1024 * 1024,
+            "3 秒滑动测速器不应放大脉冲尖峰，实际 max_displayed={max_displayed}"
+        );
+        let (final_disp, final_eta_bps) = est.record_at(t0 + Duration::from_millis(5000), total);
+        assert!(
+            final_disp >= 1_200_000 && final_disp <= 2_800_000,
+            "稳态显示速度应靠近真实均值 2 MB/s，实际={final_disp}"
+        );
+        assert!(
+            final_eta_bps >= 1_200_000 && final_eta_bps <= 2_800_000,
+            "ETA 速度应靠近真实均值 2 MB/s，实际={final_eta_bps}"
+        );
     }
 }

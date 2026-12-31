@@ -15,10 +15,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use neojet_core::{
     AppPreferences, AppThemeMode, BtTrackerSubscription, CloseWindowAction, CustomProxyScheme,
-    PostCompleteAction, ProxyMode, ProxySettings, YtDlpEnvStatus, default_ed2k_nodes_dat_urls_text,
-    default_ed2k_server_met_urls_text, default_ed2k_servers_text, normalize_multiline_entries,
-    parse_browser_blacklist_multiline, parse_custom_trackers_multiline,
-    parse_ed2k_servers_multiline, parse_http_urls_multiline, validate_tracker_subscription_url,
+    MAX_DISK_CACHE_MB, MIN_DISK_CACHE_MB, PostCompleteAction, ProxyMode, ProxySettings,
+    YtDlpEnvStatus, default_ed2k_nodes_dat_urls_text, default_ed2k_server_met_urls_text,
+    default_ed2k_servers_text, normalize_multiline_entries, parse_browser_blacklist_multiline,
+    parse_custom_trackers_multiline, parse_ed2k_servers_multiline, parse_http_urls_multiline,
+    validate_tracker_subscription_url,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -33,6 +34,7 @@ pub struct SettingsPage {
     def_threads_input: Entity<InputState>,
     def_dir_input: Entity<InputState>,
     speed_limit_kbps_input: Entity<InputState>,
+    disk_cache_mb_input: Entity<InputState>,
     proxy_host_input: Entity<InputState>,
     proxy_port_input: Entity<InputState>,
     proxy_user_input: Entity<InputState>,
@@ -88,6 +90,11 @@ impl SettingsPage {
             InputState::new(window, cx)
                 .placeholder("留空或填 0 表示不限速")
                 .default_value(format_speed_limit_kbps(current.global_speed_limit_bps))
+        });
+        let disk_cache_mb_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("4 ~ 512 MB（默认 32）")
+                .default_value(current.disk_cache_mb.to_string())
         });
 
         let proxy_host_input = cx.new(|cx| {
@@ -212,6 +219,7 @@ impl SettingsPage {
             def_threads_input,
             def_dir_input,
             speed_limit_kbps_input,
+            disk_cache_mb_input,
             proxy_host_input,
             proxy_port_input,
             proxy_user_input,
@@ -255,6 +263,8 @@ impl SettingsPage {
         self.speed_limit_kbps_input.update(cx, |s, cx| {
             s.set_value(format_speed_limit_kbps(p.global_speed_limit_bps), window, cx)
         });
+        self.disk_cache_mb_input
+            .update(cx, |s, cx| s.set_value(p.disk_cache_mb.to_string(), window, cx));
         self.proxy_host_input
             .update(cx, |s, cx| s.set_value(p.proxy.host.clone(), window, cx));
         self.proxy_port_input
@@ -322,6 +332,7 @@ impl SettingsPage {
                 != p.default_save_dir.to_string_lossy().as_ref()
             || self.speed_limit_kbps_input.read(cx).value().trim()
                 != format_speed_limit_kbps(p.global_speed_limit_bps)
+            || self.disk_cache_mb_input.read(cx).value().trim() != p.disk_cache_mb.to_string()
             || self.proxy_mode != p.proxy.mode
             || self.proxy_scheme != p.proxy.scheme
             || self.proxy_host_input.read(cx).value().trim() != p.proxy.host.trim()
@@ -464,6 +475,27 @@ impl SettingsPage {
                 None => {
                     self.error_msg =
                         Some("全局速度上限必须是有效的非负整数 (单位 KB/s)".into());
+                    self.feedback_msg = None;
+                    self.store.update(cx, |s, cx| {
+                        s.active_settings_section = SettingsSection::Download;
+                        cx.notify();
+                    });
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+
+        let cache_raw = self.disk_cache_mb_input.read(cx).value().trim().to_string();
+        let disk_cache_mb = if cache_raw.is_empty() {
+            current.disk_cache_mb
+        } else {
+            match cache_raw.parse::<u32>() {
+                Ok(n) if (MIN_DISK_CACHE_MB..=MAX_DISK_CACHE_MB).contains(&n) => n,
+                _ => {
+                    self.error_msg = Some(format!(
+                        "磁盘写缓存（内存缓冲区）必须是 {MIN_DISK_CACHE_MB} ~ {MAX_DISK_CACHE_MB} 之间的整数 (MB)"
+                    ));
                     self.feedback_msg = None;
                     self.store.update(cx, |s, cx| {
                         s.active_settings_section = SettingsSection::Download;
@@ -643,6 +675,7 @@ impl SettingsPage {
             clipboard_monitoring: current.clipboard_monitoring,
             show_dropzone: current.show_dropzone,
             global_speed_limit_bps,
+            disk_cache_mb,
             browser_intercept_enabled: current.browser_intercept_enabled,
             browser_silent_download: current.browser_silent_download,
             browser_min_size_mb,
@@ -1114,6 +1147,7 @@ impl SettingsPage {
 
         let dir_for_picker = self.def_dir_input.clone();
         let current_speed_txt = self.speed_limit_kbps_input.read(cx).value().trim().to_string();
+        let current_cache_txt = self.disk_cache_mb_input.read(cx).value().trim().to_string();
         let use_server_time = self.store.read(cx).preferences.use_server_time;
         let store_srv_time = self.store.clone();
 
@@ -1255,12 +1289,63 @@ impl SettingsPage {
             muted,
         ));
 
+        let cache_presets = [
+            ("16 MB", "16"),
+            ("32 MB（推荐）", "32"),
+            ("64 MB", "64"),
+            ("128 MB", "128"),
+            ("256 MB", "256"),
+        ];
+        let mut cache_preset_row = h_flex().gap_2().flex_wrap().w_full();
+        for (idx, (label, mb_val)) in cache_presets.into_iter().enumerate() {
+            let input_ref = self.disk_cache_mb_input.clone();
+            let is_active = current_cache_txt == mb_val;
+            let target = mb_val.to_string();
+            let btn = Button::new(("cache-preset-btn", idx))
+                .small()
+                .label(label)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    input_ref.update(cx, |st, cx| {
+                        st.set_value(target.clone(), window, cx);
+                    });
+                    this.error_msg = None;
+                    this.feedback_msg = None;
+                    cx.notify();
+                }));
+            cache_preset_row = cache_preset_row.child(if is_active {
+                btn.primary()
+            } else {
+                btn.outline()
+            });
+        }
+
+        let cache_card = section_card(
+            "磁盘写缓存（内存缓冲区）",
+            "将高速下载收到的碎片数据先聚合在内存中，攒满大块后异步顺序刷盘；BT 校验时也可直接命中内存减少读盘，显著降低速度跳动与硬盘抖动",
+            border,
+            card_bg,
+            muted,
+        )
+        .child(
+            v_flex()
+                .gap_2()
+                .w_full()
+                .child(div().text_xs().text_color(muted).child("推荐档位"))
+                .child(cache_preset_row),
+        )
+        .child(field_row(
+            "自定义内存缓冲区大小 (MB，范围 4 ~ 512；保存后对新启动或恢复的任务生效)",
+            Input::new(&self.disk_cache_mb_input),
+            muted,
+        ));
+
         v_flex()
             .w_full()
             .max_w(px(720.))
             .gap_4()
-            .child(page_header("下载与限速", "设置默认保存路径、并发任务/线程调度及全局限速", muted))
+            .child(page_header("下载与限速", "设置默认保存路径、并发任务/线程调度、内存写缓存及全局限速", muted))
             .child(storage_card)
+            .child(cache_card)
             .child(speed_card)
     }
 

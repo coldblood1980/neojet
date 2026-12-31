@@ -1,4 +1,5 @@
 pub mod batch_task_modal;
+pub mod bt_select_modal;
 pub mod detail_panel;
 pub mod drop_zone;
 pub mod main_window;

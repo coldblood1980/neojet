@@ -1,11 +1,12 @@
 use crate::store::{AppStore, SettingsSection, SidebarFilter};
 use crate::views::{
+    bt_select_modal::open_bt_select_dialog,
     drop_zone::DropZoneView,
     main_window::MainWindow,
     new_task_modal::{NewTaskPrefill, open_new_task_dialog},
     ytdlp_modal::open_ytdlp_dialog,
 };
-use neojet_core::CloseWindowAction;
+use neojet_core::{CloseWindowAction, ProtocolKind};
 use neojet_platform::win_dropzone::{
     bring_window_to_front, extract_hwnd, hide_window_to_tray, invalidate_dropzone_window,
 };
@@ -54,7 +55,15 @@ pub fn ensure_main_window_visible(store: Entity<AppStore>, cx: &mut App) {
                     if window.has_active_dialog(cx) {
                         window.close_all_dialogs(cx);
                     }
-                    open_new_task_dialog(store_for_win, prefill, window, cx);
+                    if prefill
+                        .url
+                        .as_deref()
+                        .is_some_and(|u| ProtocolKind::detect(u) == ProtocolKind::BitTorrent)
+                    {
+                        open_bt_select_dialog(store_for_win, prefill, window, cx);
+                    } else {
+                        open_new_task_dialog(store_for_win, prefill, window, cx);
+                    }
                 } else if show_settings && window.has_active_dialog(cx) {
                     window.close_all_dialogs(cx);
                 }
@@ -114,7 +123,13 @@ pub fn ensure_main_window_visible(store: Entity<AppStore>, cx: &mut App) {
                         if let Some(yt_prefill) = maybe_ytdlp {
                             open_ytdlp_dialog(store_for_dlg, Some(yt_prefill), window, cx);
                         } else if let Some(prefill) = maybe_prefill {
-                            open_new_task_dialog(store_for_dlg, prefill, window, cx);
+                            if prefill.url.as_deref().is_some_and(|u| {
+                                ProtocolKind::detect(u) == ProtocolKind::BitTorrent
+                            }) {
+                                open_bt_select_dialog(store_for_dlg, prefill, window, cx);
+                            } else {
+                                open_new_task_dialog(store_for_dlg, prefill, window, cx);
+                            }
                         }
                         window.refresh();
                     });

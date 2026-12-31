@@ -1,4 +1,4 @@
-use crate::disk::RandomAccessFile;
+use crate::disk::{RandomAccessFile, SegmentWriteBuffer, compute_worker_flush_chunk_bytes};
 use crate::error::{CoreError, CoreResult};
 use crate::ftp_driver::download_ftp_segment;
 use crate::http_driver::{
@@ -1951,6 +1951,7 @@ async fn run_ed2k_peer_worker(
     seg_table: Arc<SharedSegmentTable>,
     disk: RandomAccessFile,
     limiter: HierarchicalLimiter,
+    flush_chunk_bytes: usize,
     connected_peers: Arc<AtomicU32>,
     task_id: TaskId,
     event_tx: UnboundedSender<EngineEvent>,
@@ -2093,6 +2094,13 @@ async fn run_ed2k_peer_worker(
         let mut compressed_accum: HashMap<u64, CompressedBlockAccum> = HashMap::new();
         let mut pending_blocks: VecDeque<(u64, u64)> = VecDeque::new();
         let mut seg_done = false;
+        let mut seg_err: Option<CoreError> = None;
+
+        let table_for_flush = Arc::clone(&seg_table);
+        let seg_idx = work.seg_index;
+        let mut write_buf = SegmentWriteBuffer::new(disk.clone(), flush_chunk_bytes, move |end| {
+            table_for_flush.confirm_flushed(seg_idx, end);
+        });
 
         while !seg_done {
             // 填充最多 3 个子块流水线
@@ -2104,15 +2112,33 @@ async fn run_ed2k_peer_worker(
                     pending_blocks.push_back((next_req_offset, b_end));
                     next_req_offset = b_end;
                 }
-                send_request_parts(&mut stream, &link.file_hash, use_i64, &batch).await?;
+                if let Err(e) =
+                    send_request_parts(&mut stream, &link.file_hash, use_i64, &batch).await
+                {
+                    seg_err = Some(e);
+                    break;
+                }
             } else if pending_blocks.is_empty() {
                 break;
             }
 
             let (proto, opcode, payload) = tokio::select! {
-                _ = cancel_token.cancelled() => return Err(CoreError::Cancelled),
+                _ = cancel_token.cancelled() => {
+                    seg_err = Some(CoreError::Cancelled);
+                    break;
+                }
                 r = tokio::time::timeout(Duration::from_secs(20), read_ed2k_packet(&mut stream)) => {
-                    r.map_err(|_| CoreError::Ed2k(format!("Peer [{peer_ep}] 数据包接收超时")))??
+                    match r {
+                        Ok(Ok(pkt)) => pkt,
+                        Ok(Err(e)) => {
+                            seg_err = Some(e);
+                            break;
+                        }
+                        Err(_) => {
+                            seg_err = Some(CoreError::Ed2k(format!("Peer [{peer_ep}] 数据包接收超时")));
+                            break;
+                        }
+                    }
                 }
             };
 
@@ -2213,11 +2239,9 @@ async fn run_ed2k_peer_worker(
                     seg_table.claim_chunk(work.seg_index, offset, slice.len());
                 if write_len > 0 {
                     limiter.acquire(write_len).await;
-                    if let Err(io_err) = disk
-                        .write_all_at(offset, Bytes::copy_from_slice(&slice[..write_len]))
-                        .await
-                    {
-                        seg_table.mark_failure(work.seg_index, Some(offset));
+                    if let Err(io_err) = write_buf.write(offset, &slice[..write_len]).await {
+                        let _ = write_buf.finish().await;
+                        seg_table.rollback_unflushed(work.seg_index);
                         seg_guard.complete();
                         return Err(io_err);
                     }
@@ -2234,7 +2258,6 @@ async fn run_ed2k_peer_worker(
 
                 if reached_end {
                     seg_done = true;
-                    seg_guard.complete();
                     emit_worker_log(
                         &event_tx,
                         task_id,
@@ -2244,6 +2267,18 @@ async fn run_ed2k_peer_worker(
                     );
                 }
             }
+        }
+
+        if let Err(io_err) = write_buf.finish().await {
+            seg_table.rollback_unflushed(work.seg_index);
+            seg_guard.complete();
+            return Err(io_err);
+        }
+        if seg_done {
+            seg_guard.complete();
+        }
+        if let Some(err) = seg_err {
+            return Err(err);
         }
     }
 
@@ -2294,12 +2329,15 @@ pub async fn execute_ed2k_download(
     seg_table: Arc<SharedSegmentTable>,
     disk: RandomAccessFile,
     limiter: HierarchicalLimiter,
+    disk_cache_mb: u32,
     socks_proxy: Option<String>,
     ed2k_cfg: Option<Ed2kRuntimeConfig>,
     connected_peers: Arc<AtomicU32>,
     event_tx: UnboundedSender<EngineEvent>,
     cancel_token: CancelToken,
 ) -> CoreResult<()> {
+    let max_peers_hint = (task.max_threads as usize).clamp(1, MAX_ED2K_CONCURRENT_PEERS) as u8;
+    let flush_chunk_bytes = compute_worker_flush_chunk_bytes(disk_cache_mb, max_peers_hint);
     let task_sources = collect_ed2k_sources(&link, &task.mirror_urls, Some(&Ed2kRuntimeConfig::default()), false);
     let task_has_any = !task_sources.servers.is_empty()
         || !task_sources.peers.is_empty()
@@ -2550,13 +2588,28 @@ pub async fn execute_ed2k_download(
                 let res = match proto {
                     ProtocolKind::Ftp => {
                         download_ftp_segment(
-                            &seed_url, true, &work, &seg_w, &disk_w, &lim_w, &ct_w,
+                            &seed_url,
+                            true,
+                            &work,
+                            &seg_w,
+                            &disk_w,
+                            &lim_w,
+                            flush_chunk_bytes,
+                            &ct_w,
                         )
                         .await
                     }
                     _ => {
                         download_single_assignment(
-                            &client_w, &seed_url, &headers_w, true, &work, &seg_w, &disk_w, &lim_w,
+                            &client_w,
+                            &seed_url,
+                            &headers_w,
+                            true,
+                            &work,
+                            &seg_w,
+                            &disk_w,
+                            &lim_w,
+                            flush_chunk_bytes,
                             &ct_w,
                         )
                         .await
@@ -2637,6 +2690,7 @@ pub async fn execute_ed2k_download(
                     Arc::clone(&seg_w),
                     disk_w.clone(),
                     lim_w.clone(),
+                    flush_chunk_bytes,
                     Arc::clone(&cp_w),
                     tid,
                     tx_w.clone(),

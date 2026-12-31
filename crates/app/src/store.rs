@@ -582,6 +582,9 @@ impl AppStore {
             .send(UiCommand::UpdateGlobalSpeedLimit(prefs.global_speed_limit_bps));
         let _ = self
             .engine
+            .send(UiCommand::UpdateDiskCacheMb(prefs.disk_cache_mb));
+        let _ = self
+            .engine
             .send(UiCommand::UpdateProxySettings(prefs.proxy.clone()));
         let _ = self.engine.send(UiCommand::UpdateYtDlpTools {
             ytdlp_path: prefs.ytdlp_path.clone(),
@@ -658,6 +661,11 @@ pub fn status_label(status: TaskStatus) -> &'static str {
 
 pub fn reveal_task_in_folder(task: &DownloadTask) {
     let target = task.target_path();
+    if target.is_dir() {
+        let _ = open::that(&target);
+        return;
+    }
+
     let temp = task.temp_path();
     let file_to_select = if target.exists() {
         Some(target)

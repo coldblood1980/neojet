@@ -1,4 +1,4 @@
-use crate::disk::RandomAccessFile;
+use crate::disk::{RandomAccessFile, SegmentWriteBuffer, compute_worker_flush_chunk_bytes};
 use crate::error::{CoreError, CoreResult};
 use crate::ftp_driver::{
     download_ftp_segment, execute_ftp_unknown_size_download, probe_ftp_url,
@@ -64,6 +64,8 @@ pub mod tokio_util_cancel {
 const DEFAULT_USER_AGENT: &str =
     concat!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Neojet/", env!("CARGO_PKG_VERSION"));
 const MAX_SEGMENT_RETRIES: u8 = 5;
+const HTTP_CLIENT_POOL_SIZE: usize = 4;
+const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone)]
 pub struct ProbeMetadata {
@@ -82,6 +84,7 @@ pub struct SharedSegmentTable {
 
 struct SegmentTableInner {
     segments: Vec<Segment>,
+    flushed_bytes: Vec<u64>,
     retries: Vec<u8>,
 }
 
@@ -104,10 +107,12 @@ impl SharedSegmentTable {
                 }
             }
         }
+        let flushed_bytes = initial_segments.iter().map(|s| s.current_byte).collect();
         let len = initial_segments.len();
         Self {
             inner: Mutex::new(SegmentTableInner {
                 segments: initial_segments,
+                flushed_bytes,
                 retries: vec![0; len],
             }),
         }
@@ -117,6 +122,64 @@ impl SharedSegmentTable {
         let guard = self.inner.lock().expect("segment table mutex poisoned");
         let downloaded = guard.segments.iter().map(Segment::downloaded).sum();
         (downloaded, guard.segments.clone())
+    }
+
+    /// 返回严格已物理落盘的双水位断点快照（供 SQLite 1 秒定时刷库与异常恢复使用）
+    pub fn persisted_snapshot(&self) -> (u64, Vec<Segment>) {
+        let guard = self.inner.lock().expect("segment table mutex poisoned");
+        let mut persisted = Vec::with_capacity(guard.segments.len());
+        let mut downloaded: u64 = 0;
+        for (i, seg) in guard.segments.iter().enumerate() {
+            let mut copy = seg.clone();
+            let flushed = guard
+                .flushed_bytes
+                .get(i)
+                .copied()
+                .unwrap_or(seg.start_byte)
+                .clamp(seg.start_byte, seg.end_byte.saturating_add(1));
+            copy.current_byte = flushed;
+            if copy.status == SegmentStatus::Completed && flushed <= copy.end_byte {
+                copy.status = SegmentStatus::Pending;
+            }
+            downloaded = downloaded.saturating_add(copy.downloaded());
+            persisted.push(copy);
+        }
+        (downloaded, persisted)
+    }
+
+    pub fn confirm_flushed(&self, seg_index: u16, flushed_offset: u64) {
+        let mut guard = self.inner.lock().expect("segment table mutex poisoned");
+        let idx = seg_index as usize;
+        if let Some(seg) = guard.segments.get(idx) {
+            let clamped = flushed_offset.clamp(seg.start_byte, seg.end_byte.saturating_add(1));
+            if let Some(slot) = guard.flushed_bytes.get_mut(idx) {
+                if clamped > *slot {
+                    *slot = clamped;
+                }
+            }
+        }
+    }
+
+    pub fn rollback_unflushed(&self, seg_index: u16) -> u8 {
+        let mut guard = self.inner.lock().expect("segment table mutex poisoned");
+        let idx = seg_index as usize;
+        let flushed = guard.flushed_bytes.get(idx).copied().unwrap_or(0);
+        let completed = {
+            let seg = &mut guard.segments[idx];
+            seg.current_byte = flushed.clamp(seg.start_byte, seg.end_byte.saturating_add(1));
+            if seg.current_byte > seg.end_byte {
+                seg.status = SegmentStatus::Completed;
+                true
+            } else {
+                seg.status = SegmentStatus::Error;
+                false
+            }
+        };
+        if completed {
+            return 0;
+        }
+        guard.retries[idx] = guard.retries[idx].saturating_add(1);
+        guard.retries[idx]
     }
 
     pub fn is_all_completed(&self) -> bool {
@@ -210,6 +273,7 @@ impl SharedSegmentTable {
             end_byte: old_end,
             status: SegmentStatus::Active,
         });
+        guard.flushed_bytes.push(mid);
         guard.retries.push(0);
 
         Some(AssignedSegmentWork {
@@ -284,12 +348,53 @@ impl SharedSegmentTable {
     }
 }
 
+/// 4 实例条带化 HTTP 客户端池：让多线程分片分散到多条独立 TCP/TLS 连接上，避免单 HTTP/2 连接队头阻塞
+#[derive(Clone)]
+pub struct HttpClientPool {
+    clients: Arc<Vec<reqwest::Client>>,
+}
+
+impl HttpClientPool {
+    pub fn new(proxy: &ProxySettings) -> CoreResult<Self> {
+        let mut clients = Vec::with_capacity(HTTP_CLIENT_POOL_SIZE);
+        for _ in 0..HTTP_CLIENT_POOL_SIZE {
+            clients.push(build_http_client(proxy)?);
+        }
+        Ok(Self {
+            clients: Arc::new(clients),
+        })
+    }
+
+    pub fn from_single(client: reqwest::Client) -> Self {
+        Self {
+            clients: Arc::new(vec![client]),
+        }
+    }
+
+    pub fn primary(&self) -> &reqwest::Client {
+        &self.clients[0]
+    }
+
+    pub fn pick(&self, worker_id: u8) -> &reqwest::Client {
+        let idx = usize::from(worker_id.saturating_sub(1)) % self.clients.len();
+        &self.clients[idx]
+    }
+}
+
 pub fn build_http_client(proxy: &ProxySettings) -> CoreResult<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::limited(10))
-        .tcp_nodelay(true);
+        .tcp_nodelay(true)
+        .tcp_keepalive(Duration::from_secs(30))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(32)
+        .http2_adaptive_window(true)
+        .http2_initial_stream_window_size(4 * 1024 * 1024)
+        .http2_initial_connection_window_size(16 * 1024 * 1024)
+        .http2_keep_alive_interval(Duration::from_secs(20))
+        .http2_keep_alive_while_idle(true);
 
     match proxy.mode {
         ProxyMode::NoProxy => {
@@ -638,13 +743,15 @@ impl MirrorSourcePool {
     }
 }
 
-/// 执行多线程分片下载（带动态对半窃取 + MHT HTTP/FTP 多镜像并发与故障自动漂移）
+/// 执行多线程分片下载（带动态对半窃取 + 写后置双缓冲聚合 + MHT HTTP/FTP 多镜像并发与故障自动漂移）
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_segmented_download(
-    client: reqwest::Client,
+    client_pool: HttpClientPool,
     task: DownloadTask,
     seg_table: Arc<SharedSegmentTable>,
     disk: RandomAccessFile,
     limiter: HierarchicalLimiter,
+    disk_cache_mb: u32,
     event_tx: UnboundedSender<EngineEvent>,
     cancel_token: CancelToken,
 ) -> CoreResult<()> {
@@ -655,6 +762,7 @@ pub async fn execute_segmented_download(
     } else {
         1
     };
+    let flush_chunk_bytes = compute_worker_flush_chunk_bytes(disk_cache_mb, worker_count);
 
     if mirror_pool.is_multi_mirror() {
         emit_worker_log(
@@ -671,7 +779,7 @@ pub async fn execute_segmented_download(
 
     let mut handles = Vec::with_capacity(worker_count as usize);
     for worker_id in 1..=worker_count {
-        let client_c = client.clone();
+        let client_c = client_pool.pick(worker_id).clone();
         let pool_c = Arc::clone(&mirror_pool);
         let headers_c = task.headers.clone();
         let accept_ranges = task.accept_ranges;
@@ -693,6 +801,7 @@ pub async fn execute_segmented_download(
                 table_c,
                 disk_c,
                 limiter_c,
+                flush_chunk_bytes,
                 tx_c,
                 cancel_c,
             )
@@ -750,6 +859,7 @@ async fn run_segment_worker(
     seg_table: Arc<SharedSegmentTable>,
     disk: RandomAccessFile,
     limiter: HierarchicalLimiter,
+    flush_chunk_bytes: usize,
     event_tx: UnboundedSender<EngineEvent>,
     cancel_token: CancelToken,
 ) -> CoreResult<()> {
@@ -811,6 +921,7 @@ async fn run_segment_worker(
                         &seg_table,
                         &disk,
                         &limiter,
+                        flush_chunk_bytes,
                         &cancel_token,
                     )
                     .await
@@ -825,6 +936,7 @@ async fn run_segment_worker(
                         &seg_table,
                         &disk,
                         &limiter,
+                        flush_chunk_bytes,
                         &cancel_token,
                     )
                     .await
@@ -907,9 +1019,10 @@ pub(crate) async fn download_single_assignment(
     headers: &RequestHeaders,
     accept_ranges: bool,
     work: &AssignedSegmentWork,
-    seg_table: &SharedSegmentTable,
+    seg_table: &Arc<SharedSegmentTable>,
     disk: &RandomAccessFile,
     limiter: &HierarchicalLimiter,
+    flush_chunk_bytes: usize,
     cancel_token: &CancelToken,
 ) -> CoreResult<()> {
     let mut req_headers = build_header_map(headers, accept_ranges);
@@ -936,19 +1049,46 @@ pub(crate) async fn download_single_assignment(
         return Err(CoreError::HttpStatus(status.as_u16()));
     }
 
+    let table_for_flush = Arc::clone(seg_table);
+    let seg_idx = work.seg_index;
+    let mut write_buf = SegmentWriteBuffer::new(disk.clone(), flush_chunk_bytes, move |end| {
+        table_for_flush.confirm_flushed(seg_idx, end);
+    });
+
     let mut stream = resp.bytes_stream();
     let mut offset = work.start_offset;
+    let mut stream_err: Option<CoreError> = None;
 
     loop {
         let maybe_chunk = tokio::select! {
-            _ = cancel_token.cancelled() => return Err(CoreError::Cancelled),
-            item = stream.next() => item,
+            _ = cancel_token.cancelled() => {
+                stream_err = Some(CoreError::Cancelled);
+                break;
+            }
+            item = tokio::time::timeout(STREAM_STALL_TIMEOUT, stream.next()) => {
+                match item {
+                    Ok(v) => v,
+                    Err(_) => {
+                        stream_err = Some(CoreError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "HTTP 数据流 15 秒无响应，自动重连",
+                        )));
+                        break;
+                    }
+                }
+            }
         };
 
         let Some(chunk_res) = maybe_chunk else {
             break;
         };
-        let chunk = chunk_res?;
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                stream_err = Some(e.into());
+                break;
+            }
+        };
         if chunk.is_empty() {
             continue;
         }
@@ -958,18 +1098,27 @@ pub(crate) async fn download_single_assignment(
 
         if write_len > 0 {
             limiter.acquire(write_len).await;
-            let slice = chunk.slice(..write_len);
-            if let Err(io_err) = disk.write_all_at(offset, slice).await {
-                seg_table.mark_failure(work.seg_index, Some(offset));
+            if let Err(io_err) = write_buf.write(offset, &chunk[..write_len]).await {
+                let _ = write_buf.finish().await;
+                seg_table.rollback_unflushed(work.seg_index);
                 return Err(io_err);
             }
             offset += write_len as u64;
         }
 
         if reached_end {
-            // 若该分片后半段已被其他空闲线程动态窃取，主动断开多余连接结束本分片
-            return Ok(());
+            // 若该分片后半段已被其他空闲线程动态窃取，主动断开多余连接并刷盘收尾
+            break;
         }
+    }
+
+    if let Err(flush_err) = write_buf.finish().await {
+        seg_table.rollback_unflushed(work.seg_index);
+        return Err(flush_err);
+    }
+
+    if let Some(err) = stream_err {
+        return Err(err);
     }
 
     // 校验流自然结束时是否确实写完了本分片（防止服务端提前静默断流）
@@ -991,8 +1140,10 @@ pub async fn execute_unknown_size_download(
     downloaded_counter: Arc<std::sync::atomic::AtomicU64>,
     disk: RandomAccessFile,
     limiter: HierarchicalLimiter,
+    disk_cache_mb: u32,
     cancel_token: CancelToken,
 ) -> CoreResult<u64> {
+    let flush_chunk_bytes = compute_worker_flush_chunk_bytes(disk_cache_mb, 1);
     let target_url = task.final_url.as_deref().unwrap_or(&task.url);
     if ProtocolKind::detect(target_url) == ProtocolKind::Ftp {
         return execute_ftp_unknown_size_download(
@@ -1000,6 +1151,7 @@ pub async fn execute_unknown_size_download(
             downloaded_counter,
             disk,
             limiter,
+            flush_chunk_bytes,
             cancel_token,
         )
         .await;
@@ -1016,26 +1168,56 @@ pub async fn execute_unknown_size_download(
         return Err(CoreError::HttpStatus(resp.status().as_u16()));
     }
 
+    let mut write_buf = SegmentWriteBuffer::new(disk.clone(), flush_chunk_bytes, |_| {});
     let mut stream = resp.bytes_stream();
     let mut offset: u64 = 0;
+    let mut stream_err: Option<CoreError> = None;
 
     loop {
         let maybe_chunk = tokio::select! {
-            _ = cancel_token.cancelled() => return Err(CoreError::Cancelled),
-            item = stream.next() => item,
+            _ = cancel_token.cancelled() => {
+                stream_err = Some(CoreError::Cancelled);
+                break;
+            }
+            item = tokio::time::timeout(STREAM_STALL_TIMEOUT, stream.next()) => {
+                match item {
+                    Ok(v) => v,
+                    Err(_) => {
+                        stream_err = Some(CoreError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "HTTP 流 15 秒无响应",
+                        )));
+                        break;
+                    }
+                }
+            }
         };
         let Some(chunk_res) = maybe_chunk else {
             break;
         };
-        let chunk = chunk_res?;
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                stream_err = Some(e.into());
+                break;
+            }
+        };
         if chunk.is_empty() {
             continue;
         }
         limiter.acquire(chunk.len()).await;
         let len = chunk.len() as u64;
-        disk.write_all_at(offset, chunk).await?;
+        if let Err(io_err) = write_buf.write(offset, &chunk).await {
+            let _ = write_buf.finish().await;
+            return Err(io_err);
+        }
         offset += len;
         downloaded_counter.store(offset, Ordering::Relaxed);
+    }
+
+    write_buf.finish().await?;
+    if let Some(err) = stream_err {
+        return Err(err);
     }
 
     disk.sync_data().await?;
@@ -1145,4 +1327,38 @@ fn parse_content_disposition(header_str: &str) -> Option<String> {
     }
 
     fallback_filename
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_shared_segment_table_dual_watermark_and_rollback() {
+        let segs = vec![Segment {
+            index: 0,
+            start_byte: 0,
+            current_byte: 0,
+            end_byte: 1023,
+            status: SegmentStatus::Pending,
+        }];
+        let table = SharedSegmentTable::new(segs);
+        let work = table.acquire_work().expect("acquire work");
+        assert_eq!(work.seg_index, 0);
+
+        let (claimed, done) = table.claim_chunk(0, 0, 512);
+        assert_eq!(claimed, 512);
+        assert!(!done);
+        // 网络已认领 512，但磁盘尚未确认刷盘 -> persisted_snapshot 仍为 0
+        assert_eq!(table.snapshot().0, 512);
+        assert_eq!(table.persisted_snapshot().0, 0);
+
+        table.confirm_flushed(0, 256);
+        assert_eq!(table.persisted_snapshot().0, 256);
+
+        let retries = table.rollback_unflushed(0);
+        assert_eq!(retries, 1);
+        assert_eq!(table.snapshot().0, 256);
+        assert_eq!(table.persisted_snapshot().0, 256);
+    }
 }

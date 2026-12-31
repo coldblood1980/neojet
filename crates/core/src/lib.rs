@@ -14,6 +14,7 @@ pub mod storage;
 
 pub use batch::{MAX_BATCH_EXPAND_COUNT, WildcardStarSpec, expand_batch_urls};
 pub use error::{CoreError, CoreResult};
+pub use http_driver::tokio_util_cancel::CancelToken;
 pub use manager::{DownloadManager, EngineHandle, ManagerConfig};
 pub use model::*;
 pub use protocol::*;

@@ -2,6 +2,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+const MAX_LIMITER_SLICE_BYTES: usize = 32 * 1024;
+const LIMITER_BURST_WINDOW: Duration = Duration::from_millis(80);
+
 /// 基于虚拟时间票据预订 (Virtual Time Reservation) 的无循环精确令牌桶限速器
 pub struct RateLimiter {
     /// 每秒允许字节数；0 表示不限速
@@ -49,9 +52,9 @@ impl RateLimiter {
                 .lock()
                 .expect("rate limiter mutex poisoned");
             let now = Instant::now();
-            // 允许最多 200ms 的突发窗口，避免微小网络抖动造成吞吐下降
+            // 允许最多 80ms 的突发窗口，既抵御微小抖动又防止大突发脉冲
             let burst_floor = now
-                .checked_sub(Duration::from_millis(200))
+                .checked_sub(LIMITER_BURST_WINDOW)
                 .unwrap_or(now);
             let base = (*next_free).max(burst_floor);
             let cost = Duration::from_secs_f64(bytes as f64 / rate as f64);
@@ -85,8 +88,20 @@ impl HierarchicalLimiter {
         self.task.set_limit(limit_bps);
     }
 
-    pub async fn acquire(&self, bytes: usize) {
-        self.task.acquire(bytes).await;
-        self.global.acquire(bytes).await;
+    pub fn is_unlimited(&self) -> bool {
+        self.task.limit().is_none() && self.global.limit().is_none()
+    }
+
+    /// 限速开启时按 <= 32 KB 细粒度切片步进放行，消除大块一次性长休眠导致的锯齿波形
+    pub async fn acquire(&self, mut bytes: usize) {
+        if bytes == 0 || self.is_unlimited() {
+            return;
+        }
+        while bytes > 0 {
+            let slice = bytes.min(MAX_LIMITER_SLICE_BYTES);
+            self.task.acquire(slice).await;
+            self.global.acquire(slice).await;
+            bytes -= slice;
+        }
     }
 }

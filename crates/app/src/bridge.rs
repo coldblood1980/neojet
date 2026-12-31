@@ -61,6 +61,7 @@ pub fn launch_background_engine() -> Result<BootstrappedEngine> {
     let ed2k_config_for_cfg = preferences.build_ed2k_runtime_config();
     let dl_dir_for_cfg = preferences.default_save_dir.clone();
     let speed_limit_for_cfg = preferences.global_speed_limit_bps;
+    let disk_cache_mb_for_cfg = preferences.disk_cache_mb;
     let proxy_for_cfg = preferences.proxy.clone();
     let ytdlp_for_cfg = preferences.ytdlp_path.clone();
     let ffmpeg_for_cfg = preferences.ffmpeg_path.clone();
@@ -106,6 +107,7 @@ pub fn launch_background_engine() -> Result<BootstrappedEngine> {
                     ffmpeg_path: ffmpeg_for_cfg,
                     app_data_dir: Some(data_dir_for_cfg),
                     use_server_time: use_server_time_for_cfg,
+                    disk_cache_mb: disk_cache_mb_for_cfg,
                 };
 
                 match DownloadManager::spawn(storage_for_mgr, cfg) {
