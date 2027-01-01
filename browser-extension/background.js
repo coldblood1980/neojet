@@ -513,7 +513,7 @@ async function queryHostStatus() {
         nativeReady: true,
         active_tasks: res.active_tasks || 0,
         global_speed_bps: res.global_speed_bps || 0,
-        version: res.version || "0.4.0",
+        version: res.version || "0.5.0",
         browser_settings: { ...cachedSettings }
       };
     }
@@ -537,7 +537,7 @@ async function queryHostStatus() {
         nativeReady: false,
         active_tasks: data.active_tasks || 0,
         global_speed_bps: data.global_speed_bps || 0,
-        version: data.version || "0.4.0",
+        version: data.version || "0.5.0",
         browser_settings: { ...cachedSettings }
       };
     }

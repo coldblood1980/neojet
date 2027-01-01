@@ -42,6 +42,7 @@ pub enum SettingsSection {
     Proxy,
     Streaming,
     Browser,
+    About,
 }
 
 #[derive(Debug, Clone)]
@@ -49,6 +50,8 @@ pub struct TaskRuntimeView {
     pub speed_bps: u64,
     pub upload_speed_bps: u64,
     pub connected_peers: Option<u32>,
+    pub active_threads: Option<u8>,
+    pub target_threads: Option<u8>,
     pub eta_seconds: Option<u64>,
     pub segments: Vec<Segment>,
 }
@@ -253,6 +256,8 @@ impl AppStore {
                         rt.speed_bps = 0;
                         rt.upload_speed_bps = 0;
                         rt.connected_peers = None;
+                        rt.active_threads = None;
+                        rt.target_threads = None;
                         rt.eta_seconds = None;
                         if updated.status == TaskStatus::Completed {
                             for seg in &mut rt.segments {
@@ -319,6 +324,8 @@ impl AppStore {
                             speed_bps: snap.speed_bps,
                             upload_speed_bps: snap.upload_speed_bps,
                             connected_peers: snap.connected_peers,
+                            active_threads: snap.active_threads,
+                            target_threads: snap.target_threads,
                             eta_seconds: snap.eta_seconds,
                             segments: snap.segments,
                         },
@@ -444,8 +451,16 @@ impl AppStore {
     }
 
     pub fn submit_new_task(&self, mut req: CreateTaskReq) {
-        if req.max_threads.is_none() {
-            req.max_threads = Some(self.preferences.default_threads_per_task);
+        if req.auto_threads.is_none() {
+            if req.max_threads.is_none() && self.preferences.adaptive_threads {
+                req.auto_threads = Some(true);
+                req.max_threads = Some(self.preferences.adaptive_max_threads);
+            } else {
+                req.auto_threads = Some(false);
+                if req.max_threads.is_none() {
+                    req.max_threads = Some(self.preferences.default_threads_per_task);
+                }
+            }
         }
         let _ = self.engine.send(UiCommand::CreateTask(req));
     }
@@ -583,6 +598,14 @@ impl AppStore {
         let _ = self
             .engine
             .send(UiCommand::UpdateDiskCacheMb(prefs.disk_cache_mb));
+        let _ = self.engine.send(UiCommand::UpdateAutoP2spConfig {
+            enabled: prefs.auto_p2sp_accelerate,
+            target_bandwidth_mbps: prefs.target_bandwidth_mbps,
+        });
+        let _ = self.engine.send(UiCommand::UpdateAdaptiveThreadConfig {
+            enabled: prefs.adaptive_threads,
+            max_threads: prefs.adaptive_max_threads,
+        });
         let _ = self
             .engine
             .send(UiCommand::UpdateProxySettings(prefs.proxy.clone()));

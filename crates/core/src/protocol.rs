@@ -23,6 +23,14 @@ pub enum UiCommand {
     ResumeAll,
     UpdateGlobalSpeedLimit(Option<u64>),
     UpdateDiskCacheMb(u32),
+    UpdateAutoP2spConfig {
+        enabled: bool,
+        target_bandwidth_mbps: u32,
+    },
+    UpdateAdaptiveThreadConfig {
+        enabled: bool,
+        max_threads: u8,
+    },
     UpdateTaskSpeedLimit {
         id: TaskId,
         limit_bps: Option<u64>,
@@ -64,6 +72,8 @@ pub struct CreateTaskReq {
     pub ytdlp_format: Option<String>,
     #[serde(default)]
     pub bt_only_files: Option<Vec<usize>>,
+    #[serde(default)]
+    pub auto_threads: Option<bool>,
 }
 
 impl CreateTaskReq {
@@ -80,6 +90,7 @@ impl CreateTaskReq {
             mirror_urls: Vec::new(),
             ytdlp_format: None,
             bt_only_files: None,
+            auto_threads: None,
         }
     }
 }
@@ -113,6 +124,8 @@ pub struct TaskProgressRuntime {
     pub speed_bps: u64,
     pub upload_speed_bps: u64,
     pub connected_peers: Option<u32>,
+    pub active_threads: Option<u8>,
+    pub target_threads: Option<u8>,
     pub eta_seconds: Option<u64>,
     pub segments: Vec<Segment>,
 }

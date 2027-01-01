@@ -5125,7 +5125,7 @@ dependencies = [
 
 [[package]]
 name = "neojet-app"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5145,7 +5145,7 @@ dependencies = [
 
 [[package]]
 name = "neojet-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -5177,7 +5177,7 @@ dependencies = [
 
 [[package]]
 name = "neojet-ipc"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "dirs 5.0.1",
  "neojet-core",
@@ -5192,7 +5192,7 @@ dependencies = [
 
 [[package]]
 name = "neojet-platform"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "raw-window-handle",
  "tokio",

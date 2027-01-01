@@ -2135,7 +2135,15 @@ async fn resolve_add_torrent_source_with_cache(
     }
 }
 
-/// 执行完整的 BT / 磁力链接下载生命周期：元数据解析 -> 任务同名文件夹落盘 -> 分片校验 -> P2P 传输监控 -> 清理未选占位文件 -> 完成通知
+/// BT 低速自动 WebSeed 桥接配置
+#[derive(Clone)]
+pub struct BtP2spAssistConfig {
+    pub trigger: CancelToken,
+    pub client_pool: crate::http_driver::HttpClientPool,
+    pub limiter: crate::limiter::HierarchicalLimiter,
+}
+
+/// 执行完整的 BT / 磁力链接下载生命周期：元数据解析 -> 任务同名文件夹落盘 -> 分片校验 -> P2P 传输监控 -> 低速 WebSeed 桥接 -> 清理未选占位文件 -> 完成通知
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_bt_download<F>(
     bt_mgr: BtSessionManager,
@@ -2144,6 +2152,7 @@ pub async fn execute_bt_download<F>(
     disk_cache_mb: u32,
     task: DownloadTask,
     bt_progress: Arc<SharedBtProgress>,
+    p2sp_ctx: Option<BtP2spAssistConfig>,
     event_tx: UnboundedSender<EngineEvent>,
     cancel_token: CancelToken,
     on_resolved: F,
@@ -2381,10 +2390,114 @@ where
     let mut poll_ticker = tokio::time::interval(Duration::from_millis(100));
     poll_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_logged_peers: u32 = 0;
+    let p2sp_trigger = p2sp_ctx.as_ref().map(|c| c.trigger.clone());
+    let mut p2sp_started = false;
+    let webseed_stop = CancelToken::new();
 
     loop {
         tokio::select! {
+            _ = async {
+                if let Some(ref trig) = p2sp_trigger {
+                    trig.cancelled().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if !p2sp_started && p2sp_trigger.is_some() => {
+                p2sp_started = true;
+                if let (Some(ref cfg), Some(listen_addr)) = (&p2sp_ctx, session.listen_addr()) {
+                    let spec_opt = handle.with_metadata(|meta| {
+                        let mut webseed_urls = crate::p2sp::extract_torrent_webseeds(&meta.torrent_bytes);
+                        for m in &task.mirror_urls {
+                            let t = m.trim();
+                            if matches!(crate::model::ProtocolKind::detect(t), crate::model::ProtocolKind::Http | crate::model::ProtocolKind::Ftp)
+                                && !webseed_urls.iter().any(|u| u == t)
+                            {
+                                webseed_urls.push(t.to_string());
+                            }
+                        }
+                        if webseed_urls.is_empty() {
+                            return None;
+                        }
+                        let mut offset = 0u64;
+                        let mut files = Vec::new();
+                        for fi in &meta.file_infos {
+                            let len = fi.len;
+                            if !fi.attrs.padding {
+                                let rel_path = normalize_display_rel_path(&fi.relative_filename);
+                                files.push(crate::p2sp::BtWebSeedFileSpan {
+                                    torrent_offset: offset,
+                                    len,
+                                    rel_path,
+                                });
+                            }
+                            offset = offset.saturating_add(len);
+                        }
+                        let is_multi_file = files.len() > 1;
+                        if !is_multi_file {
+                            let extras: Vec<String> = webseed_urls
+                                .iter()
+                                .flat_map(|u| crate::p2sp::map_known_opensource_mirrors(u))
+                                .collect();
+                            for e in extras {
+                                if !webseed_urls.contains(&e) {
+                                    webseed_urls.push(e);
+                                }
+                            }
+                        }
+                        let total_pieces = meta.lengths().total_pieces();
+                        let piece_length = u64::from(meta.info.info().piece_length);
+                        let max_workers = if task.auto_threads {
+                            const MB: u64 = 1024 * 1024;
+                            const GB: u64 = 1024 * MB;
+                            let tier = if offset < 16 * MB {
+                                2usize
+                            } else if offset < 256 * MB {
+                                4
+                            } else if offset < GB {
+                                6
+                            } else {
+                                8
+                            };
+                            let source_cap = webseed_urls.len().saturating_mul(4).clamp(1, 8);
+                            tier.min(source_cap).min(usize::from(task.max_threads.max(1))).max(1)
+                        } else {
+                            webseed_urls.len().clamp(1, 3)
+                        };
+                        Some(crate::p2sp::BtWebSeedSpec {
+                            listen_addr,
+                            info_hash: handle.info_hash().0,
+                            total_pieces,
+                            piece_length,
+                            total_bytes: offset,
+                            is_multi_file,
+                            files,
+                            webseed_urls,
+                            max_workers,
+                        })
+                    }).ok().flatten();
+
+                    if let Some(spec) = spec_opt {
+                        emit_worker_log(
+                            &event_tx,
+                            task.id,
+                            90,
+                            LogLevel::Info,
+                            format!(
+                                "BT 速度未跑满带宽，已激活 {} 个 BEP-0019 WebSeed 回环加速源（原生 SHA-1 校验保护）",
+                                spec.webseed_urls.len()
+                            ),
+                        );
+                        crate::p2sp::spawn_bt_webseed_peer_bridge(
+                            cfg.client_pool.clone(),
+                            spec,
+                            cfg.limiter.clone(),
+                            webseed_stop.clone(),
+                        );
+                    }
+                }
+            }
             _ = cancel_token.cancelled() => {
+                webseed_stop.cancel();
                 let _ = session.pause(&handle).await;
                 let tid = handle.id();
                 drop(handle);
@@ -2395,6 +2508,7 @@ where
             _ = poll_ticker.tick() => {
                 let st = handle.stats();
                 if matches!(st.state, TorrentStatsState::Error) {
+                    webseed_stop.cancel();
                     let msg = st.error.unwrap_or_else(|| "未知 BT 传输错误".into());
                     let _ = session.pause(&handle).await;
                     let tid = handle.id();
@@ -2448,6 +2562,7 @@ where
                 });
 
                 if st.finished {
+                    webseed_stop.cancel();
                     emit_worker_log(
                         &event_tx,
                         task.id,

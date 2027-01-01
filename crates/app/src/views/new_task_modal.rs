@@ -68,7 +68,12 @@ pub fn open_new_task_dialog(
 ) {
     let prefs = store.read(cx).preferences.clone();
     let default_dir = prefs.default_save_dir.to_string_lossy().into_owned();
-    let default_threads = prefs.default_threads_per_task.to_string();
+    let adaptive_enabled = prefs.adaptive_threads;
+    let default_threads = if adaptive_enabled {
+        String::new()
+    } else {
+        prefs.default_threads_per_task.to_string()
+    };
 
     let initial_url = prefill.url.unwrap_or_else(|| {
         cx.read_from_clipboard()
@@ -109,8 +114,9 @@ pub fn open_new_task_dialog(
     });
 
     let threads_input = cx.new(|cx| {
+        let placeholder = if adaptive_enabled { "自动" } else { "1 ~ 32" };
         InputState::new(window, cx)
-            .placeholder("1 ~ 32")
+            .placeholder(placeholder)
             .default_value(default_threads)
     });
 
@@ -219,18 +225,31 @@ pub fn open_new_task_dialog(
                 return SubmitOutcome::SwitchedToBtDialog;
             }
 
-            let max_threads = threads_for_submit
-                .read(cx)
-                .value()
-                .trim()
-                .parse::<u8>()
-                .unwrap_or(8)
-                .clamp(1, 32);
+            let raw_threads = threads_for_submit.read(cx).value().trim().to_string();
+            let (auto_threads_override, max_threads_override) =
+                if raw_threads.is_empty()
+                    || raw_threads.eq_ignore_ascii_case("auto")
+                    || raw_threads == "自动"
+                {
+                    (None, None)
+                } else {
+                    match raw_threads.parse::<u8>() {
+                        Ok(n) if (1..=32).contains(&n) => (Some(false), Some(n)),
+                        _ => {
+                            *err_for_submit.borrow_mut() = Some(
+                                "并发线程数请输入 1 ~ 32 之间的整数，或留空自动动态调整".into(),
+                            );
+                            window.refresh();
+                            return SubmitOutcome::StayOpen;
+                        }
+                    }
+                };
 
             let mut req = CreateTaskReq::new(raw_url);
             req.file_name = file_name;
             req.save_dir = save_dir;
-            req.max_threads = Some(max_threads);
+            req.auto_threads = auto_threads_override;
+            req.max_threads = max_threads_override;
             req.mirror_urls = mirror_urls;
             req.headers = RequestHeaders {
                 user_agent: ua_for_submit.clone().filter(|s| !s.trim().is_empty()),
@@ -388,8 +407,8 @@ pub fn open_new_task_dialog(
                     )
                     .child(
                         div()
-                            .w(px(110.))
-                            .child(field_row("并发线程 (1-32)", Input::new(&threads_input), muted)),
+                            .w(px(136.))
+                            .child(field_row("并发线程 (留空自动)", Input::new(&threads_input), muted)),
                     ),
             )
             .child(dir_row)

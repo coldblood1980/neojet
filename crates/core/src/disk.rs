@@ -117,6 +117,14 @@ impl SegmentWriteBuffer {
         Ok(())
     }
 
+    /// 立即将当前内存中尚未达到聚合阈值的待写数据提交后台落盘（供低速 P2SP 触发 4 KB 重叠校验使用）
+    pub async fn flush_now(&mut self) -> CoreResult<()> {
+        if !self.buf.is_empty() {
+            self.submit_current_buffer().await?;
+        }
+        Ok(())
+    }
+
     async fn submit_current_buffer(&mut self) -> CoreResult<()> {
         if self.buf.is_empty() {
             return Ok(());
@@ -215,6 +223,28 @@ impl RandomAccessFile {
         })
         .await
         .map_err(|e| CoreError::Internal(format!("磁盘同步线程异常: {e}")))?
+    }
+
+    /// 同步阻塞按偏移完整读取指定长度字节（供 P2SP 重叠校验与 BT 混合存储使用）
+    pub fn read_exact_at_blocking(&self, offset: u64, buf: &mut [u8]) -> CoreResult<()> {
+        read_exact_at_blocking_impl(&self.file, offset, buf)
+    }
+
+    /// 异步按偏移读取一段已落盘字节（用于 4 KB 同 Hash / 重叠特征比对）
+    pub async fn read_range_at(&self, offset: u64, len: usize) -> CoreResult<Vec<u8>> {
+        let file = Arc::clone(&self.file);
+        tokio::task::spawn_blocking(move || {
+            let mut buf = vec![0u8; len];
+            read_exact_at_blocking_impl(&file, offset, &mut buf)?;
+            Ok(buf)
+        })
+        .await
+        .map_err(|e| CoreError::Internal(format!("磁盘读取线程异常: {e}")))?
+    }
+
+    /// 同步阻塞按偏移完整写入字节（供同步 `TorrentStorage::pwrite_all` 使用）
+    pub fn write_all_at_blocking(&self, offset: u64, buf: &[u8]) -> CoreResult<()> {
+        write_at_blocking(&self.file, offset, buf)
     }
 
     /// 将打开中的文件创建/修改时间同步为服务器时间
@@ -373,6 +403,40 @@ fn write_at_blocking(file: &File, mut offset: u64, mut buf: &[u8]) -> CoreResult
             )));
         }
         buf = &buf[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn read_exact_at_blocking_impl(file: &File, mut offset: u64, mut buf: &mut [u8]) -> CoreResult<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file.seek_read(buf, offset)?;
+        if n == 0 {
+            return Err(CoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "seek_read 到达文件末尾",
+            )));
+        }
+        buf = &mut buf[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn read_exact_at_blocking_impl(file: &File, mut offset: u64, mut buf: &mut [u8]) -> CoreResult<()> {
+    use std::os::unix::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file.read_at(buf, offset)?;
+        if n == 0 {
+            return Err(CoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "read_at 到达文件末尾",
+            )));
+        }
+        buf = &mut buf[n..];
         offset += n as u64;
     }
     Ok(())

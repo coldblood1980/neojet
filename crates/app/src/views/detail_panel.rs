@@ -450,6 +450,28 @@ fn render_properties_tab(
             fg,
         ));
 
+    if matches!(
+        task.protocol,
+        ProtocolKind::Http | ProtocolKind::Ftp | ProtocolKind::Ed2k
+    ) {
+        let threads_desc = if task.auto_threads {
+            if let (Some(active), Some(target)) = (
+                rt.and_then(|r| r.active_threads),
+                rt.and_then(|r| r.target_threads),
+            ) {
+                format!(
+                    "动态智能调度 (当前活跃 {active} / 目标 {target} / 上限 {} 线程)",
+                    task.max_threads
+                )
+            } else {
+                format!("动态智能调度 (上限 {} 线程)", task.max_threads)
+            }
+        } else {
+            format!("固定 {} 线程", task.max_threads)
+        };
+        props = props.child(prop_row("并发线程:", threads_desc, muted, fg));
+    }
+
     if task.status == TaskStatus::Completed {
         if let Some(avg_bps) = task.average_speed_bps() {
             props = props.child(prop_row(

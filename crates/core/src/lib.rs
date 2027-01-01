@@ -9,11 +9,13 @@ pub mod limiter;
 pub mod manager;
 pub mod ytdlp_driver;
 pub mod model;
+pub mod p2sp;
 pub mod protocol;
 pub mod storage;
 
 pub use batch::{MAX_BATCH_EXPAND_COUNT, WildcardStarSpec, expand_batch_urls};
 pub use error::{CoreError, CoreResult};
+pub use http_driver::compute_adaptive_thread_bounds;
 pub use http_driver::tokio_util_cancel::CancelToken;
 pub use manager::{DownloadManager, EngineHandle, ManagerConfig};
 pub use model::*;

@@ -18,7 +18,12 @@ use std::rc::Rc;
 pub fn open_batch_task_dialog(store: Entity<AppStore>, window: &mut Window, cx: &mut App) {
     let prefs = store.read(cx).preferences.clone();
     let default_dir = prefs.default_save_dir.to_string_lossy().into_owned();
-    let default_threads = prefs.default_threads_per_task.to_string();
+    let adaptive_enabled = prefs.adaptive_threads;
+    let default_threads = if adaptive_enabled {
+        String::new()
+    } else {
+        prefs.default_threads_per_task.to_string()
+    };
 
     let pattern_input = cx.new(|cx| {
         InputState::new(window, cx)
@@ -28,7 +33,12 @@ pub fn open_batch_task_dialog(store: Entity<AppStore>, window: &mut Window, cx: 
     let end_input = cx.new(|cx| InputState::new(window, cx).default_value("10"));
     let pad_input = cx.new(|cx| InputState::new(window, cx).default_value("2"));
     let dir_input = cx.new(|cx| InputState::new(window, cx).default_value(default_dir));
-    let threads_input = cx.new(|cx| InputState::new(window, cx).default_value(default_threads));
+    let threads_input = cx.new(|cx| {
+        let placeholder = if adaptive_enabled { "自动" } else { "1 ~ 32" };
+        InputState::new(window, cx)
+            .placeholder(placeholder)
+            .default_value(default_threads)
+    });
     let referer_input = cx.new(|cx| {
         InputState::new(window, cx).placeholder("可选：统一防盗链 Referer")
     });
@@ -121,13 +131,25 @@ pub fn open_batch_task_dialog(store: Entity<AppStore>, window: &mut Window, cx: 
                     Some(PathBuf::from(v))
                 }
             };
-            let max_threads = threads_s
-                .read(cx)
-                .value()
-                .trim()
-                .parse::<u8>()
-                .unwrap_or(8)
-                .clamp(1, 32);
+            let raw_threads = threads_s.read(cx).value().trim().to_string();
+            let (auto_threads_override, max_threads_override) =
+                if raw_threads.is_empty()
+                    || raw_threads.eq_ignore_ascii_case("auto")
+                    || raw_threads == "自动"
+                {
+                    (None, None)
+                } else {
+                    match raw_threads.parse::<u8>() {
+                        Ok(n) if (1..=32).contains(&n) => (Some(false), Some(n)),
+                        _ => {
+                            *err_s.borrow_mut() = Some(
+                                "单任务线程数请输入 1 ~ 32 之间的整数，或留空自动动态调整".into(),
+                            );
+                            window.refresh();
+                            return false;
+                        }
+                    }
+                };
             let referer = {
                 let v = referer_s.read(cx).value().trim().to_string();
                 if v.is_empty() { None } else { Some(v) }
@@ -137,7 +159,8 @@ pub fn open_batch_task_dialog(store: Entity<AppStore>, window: &mut Window, cx: 
             for u in urls {
                 let mut req = CreateTaskReq::new(u);
                 req.save_dir = save_dir.clone();
-                req.max_threads = Some(max_threads);
+                req.auto_threads = auto_threads_override;
+                req.max_threads = max_threads_override;
                 req.headers = RequestHeaders {
                     referer: referer.clone(),
                     ..Default::default()
@@ -217,8 +240,8 @@ pub fn open_batch_task_dialog(store: Entity<AppStore>, window: &mut Window, cx: 
                     .child(div().flex_1().child(field_col("保存到目录", Input::new(&dir_input), muted)))
                     .child(
                         div()
-                            .w(px(110.))
-                            .child(field_col("单任务线程数", Input::new(&threads_input), muted)),
+                            .w(px(136.))
+                            .child(field_col("单任务线程 (留空自动)", Input::new(&threads_input), muted)),
                     ),
             )
             .child(field_col("统一 Referer (可选)", Input::new(&referer_input), muted));

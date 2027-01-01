@@ -1,8 +1,8 @@
 use crate::bt_driver::{
     execute_bt_download, extract_provisional_bt_name, fetch_tracker_subscription_list,
     inspect_bt_target, is_safe_torrent_relative_path, peek_local_torrent_suggested_name,
-    read_torrent_relative_paths, sanitize_bt_folder_name, BtDownloadOutcome, BtResolvedMeta,
-    BtSessionManager, SharedBtProgress,
+    read_torrent_relative_paths, sanitize_bt_folder_name, BtDownloadOutcome, BtP2spAssistConfig,
+    BtResolvedMeta, BtSessionManager, SharedBtProgress,
 };
 use crate::disk::{
     apply_server_file_time, parse_server_timestamp, sanitize_and_resolve_filename,
@@ -14,9 +14,9 @@ use crate::ed2k_driver::{
 use crate::error::{CoreError, CoreResult};
 use crate::ftp_driver::ParsedFtpTarget;
 use crate::http_driver::{
-    execute_segmented_download, execute_unknown_size_download, plan_initial_segments,
-    probe_task_sources, tokio_util_cancel::CancelToken, HttpClientPool, ProbeMetadata,
-    SharedSegmentTable,
+    compute_adaptive_thread_bounds, execute_segmented_download, execute_unknown_size_download,
+    plan_initial_segments, probe_task_sources, tokio_util_cancel::CancelToken,
+    AdaptiveThreadControl, HttpClientPool, ProbeMetadata, SharedSegmentTable,
 };
 use crate::ytdlp_driver::{
     download_official_ytdlp, execute_ytdlp_download, extract_ytdlp_info, probe_ytdlp_env,
@@ -29,7 +29,7 @@ use crate::storage::Storage;
 use chrono::Utc;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -51,6 +51,12 @@ pub struct ManagerConfig {
     pub app_data_dir: Option<PathBuf>,
     pub use_server_time: bool,
     pub disk_cache_mb: u32,
+    pub auto_p2sp_accelerate: bool,
+    pub target_bandwidth_mbps: u32,
+    pub p2sp_trigger_delay: Duration,
+    pub adaptive_threads: bool,
+    pub adaptive_max_threads: u8,
+    pub adaptive_eval_interval: Duration,
 }
 
 impl Default for ManagerConfig {
@@ -69,6 +75,12 @@ impl Default for ManagerConfig {
             app_data_dir: None,
             use_server_time: false,
             disk_cache_mb: DEFAULT_DISK_CACHE_MB,
+            auto_p2sp_accelerate: true,
+            target_bandwidth_mbps: 0,
+            p2sp_trigger_delay: Duration::from_secs(6),
+            adaptive_threads: false,
+            adaptive_max_threads: DEFAULT_ADAPTIVE_MAX_THREADS,
+            adaptive_eval_interval: Duration::from_millis(2500),
         }
     }
 }
@@ -132,6 +144,7 @@ enum InternalOutcome {
         bt_info_hash: Option<String>,
         segments: Vec<Segment>,
         progress_src: ProgressSource,
+        adaptive_ctrl: Option<Arc<AdaptiveThreadControl>>,
     },
     TaskRenamed {
         task_id: TaskId,
@@ -307,6 +320,171 @@ struct ActiveRuntime {
     stop_intent: Option<StopIntent>,
     speed_estimator: SlidingSpeedEstimator,
     transfer_started_at: Option<Instant>,
+    p2sp_trigger: CancelToken,
+    p2sp_triggered: bool,
+    under_bandwidth_since: Option<Instant>,
+    dynamic_peers: Arc<AtomicU32>,
+    adaptive_ctrl: Option<Arc<AdaptiveThreadControl>>,
+    aimd: AimdState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AimdDecision {
+    Hold,
+    ScaleUp { from: u8, to: u8, max_cap: u8 },
+    LockPlateau { locked_at: u8 },
+    CongestionBackoff { from: u8, to: u8, code: u16 },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AimdState {
+    last_eval_at: Option<Instant>,
+    cooldown_until: Option<Instant>,
+    probe_prev_bps: Option<u64>,
+    low_gain_streak: u8,
+    plateau_locked: bool,
+    last_seen_congestion: u32,
+    last_seen_mirrors: u8,
+}
+
+impl Default for AimdState {
+    fn default() -> Self {
+        Self {
+            last_eval_at: None,
+            cooldown_until: None,
+            probe_prev_bps: None,
+            low_gain_streak: 0,
+            plateau_locked: false,
+            last_seen_congestion: 0,
+            last_seen_mirrors: 1,
+        }
+    }
+}
+
+impl AimdState {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn evaluate(
+        &mut self,
+        now: Instant,
+        eval_interval: Duration,
+        desired: u8,
+        max_cap: u8,
+        healthy_mirrors: u8,
+        congestion_events: u32,
+        last_congestion_code: u16,
+        task_speed_bps: u64,
+        global_bps: u64,
+        cfg_bw_mbps: u32,
+        learned_peak_bps: u64,
+        limiter_saturated: bool,
+        remaining_bytes: u64,
+        has_splittable_work: bool,
+        eta_seconds: Option<u64>,
+    ) -> AimdDecision {
+        // 1. 立即响应服务端限流/过载/超时拥塞信号：乘性减半 + 冷却期
+        if congestion_events > self.last_seen_congestion {
+            self.last_seen_congestion = congestion_events;
+            let floor = if matches!(last_congestion_code, 429 | 503 | 509 | 421) {
+                1
+            } else {
+                2.min(desired.max(1))
+            };
+            let new_desired = (desired / 2).max(floor);
+            self.cooldown_until = Some(now + eval_interval.saturating_mul(2));
+            self.last_eval_at = Some(now);
+            self.probe_prev_bps = None;
+            return if new_desired < desired {
+                AimdDecision::CongestionBackoff {
+                    from: desired,
+                    to: new_desired,
+                    code: last_congestion_code,
+                }
+            } else {
+                AimdDecision::Hold
+            };
+        }
+
+        // 2. 新镜像源热注入后自动解除边际收益平台期锁定
+        if healthy_mirrors > self.last_seen_mirrors {
+            self.last_seen_mirrors = healthy_mirrors;
+            self.plateau_locked = false;
+            self.low_gain_streak = 0;
+            self.probe_prev_bps = None;
+        }
+
+        if let Some(until) = self.cooldown_until {
+            if now < until {
+                return AimdDecision::Hold;
+            }
+            self.cooldown_until = None;
+        }
+
+        if let Some(last) = self.last_eval_at {
+            if now.saturating_duration_since(last) < eval_interval {
+                return AimdDecision::Hold;
+            }
+        } else {
+            self.last_eval_at = Some(now);
+            return AimdDecision::Hold;
+        }
+        self.last_eval_at = Some(now);
+
+        let target_bps = if cfg_bw_mbps > 0 {
+            u64::from(cfg_bw_mbps) * 125_000
+        } else {
+            learned_peak_bps
+        };
+        let explicit_bw_hit = cfg_bw_mbps > 0 && target_bps > 0 && global_bps >= (target_bps * 85) / 100;
+
+        // 3. 检查上一轮扩容的边际收益（低于 5% 连续见顶则锁定最优并发）
+        if let Some(prev_bps) = self.probe_prev_bps.take() {
+            if prev_bps > 0 && task_speed_bps > 0 {
+                let gain_pct =
+                    ((task_speed_bps as f64 - prev_bps as f64) / prev_bps as f64) * 100.0;
+                if gain_pct < 5.0 {
+                    self.low_gain_streak = self.low_gain_streak.saturating_add(1);
+                    let peak_saturated =
+                        cfg_bw_mbps == 0 && learned_peak_bps > 0 && global_bps >= (learned_peak_bps * 85) / 100;
+                    let lock_after = if peak_saturated { 1 } else { 2 };
+                    if self.low_gain_streak >= lock_after {
+                        self.plateau_locked = true;
+                        return AimdDecision::LockPlateau { locked_at: desired };
+                    }
+                } else {
+                    self.low_gain_streak = 0;
+                }
+            }
+        }
+
+        // 4. 加性扩容检查
+        if self.plateau_locked
+            || limiter_saturated
+            || explicit_bw_hit
+            || task_speed_bps == 0
+            || desired >= max_cap
+            || remaining_bytes < 2 * 1024 * 1024
+            || !has_splittable_work
+            || eta_seconds.is_some_and(|eta| eta < 4)
+        {
+            return AimdDecision::Hold;
+        }
+
+        let step = if cfg_bw_mbps > 0 && global_bps < target_bps / 3 && max_cap >= 12 {
+            4
+        } else {
+            2
+        };
+        let to = desired.saturating_add(step).min(max_cap);
+        if to <= desired {
+            return AimdDecision::Hold;
+        }
+        self.probe_prev_bps = Some(task_speed_bps);
+        AimdDecision::ScaleUp {
+            from: desired,
+            to,
+            max_cap,
+        }
+    }
 }
 
 impl ActiveRuntime {
@@ -332,6 +510,11 @@ pub struct DownloadManager {
     global_limiter: Arc<RateLimiter>,
     use_server_time_flag: Arc<AtomicBool>,
     disk_cache_mb: Arc<AtomicU32>,
+    auto_p2sp_flag: Arc<AtomicBool>,
+    target_bw_mbps: Arc<AtomicU32>,
+    adaptive_threads_flag: Arc<AtomicBool>,
+    adaptive_max_threads: Arc<AtomicU8>,
+    learned_peak_bps: u64,
     tasks: HashMap<TaskId, DownloadTask>,
     active: HashMap<TaskId, ActiveRuntime>,
     event_tx: UnboundedSender<EngineEvent>,
@@ -504,6 +687,16 @@ impl DownloadManager {
                 .disk_cache_mb
                 .clamp(MIN_DISK_CACHE_MB, MAX_DISK_CACHE_MB),
         ));
+        let auto_p2sp_flag = Arc::new(AtomicBool::new(config.auto_p2sp_accelerate));
+        let target_bw_mbps = Arc::new(AtomicU32::new(
+            config.target_bandwidth_mbps.min(MAX_TARGET_BANDWIDTH_MBPS),
+        ));
+        let adaptive_threads_flag = Arc::new(AtomicBool::new(config.adaptive_threads));
+        let adaptive_max_threads = Arc::new(AtomicU8::new(
+            config
+                .adaptive_max_threads
+                .clamp(MIN_ADAPTIVE_MAX_THREADS, MAX_ADAPTIVE_MAX_THREADS),
+        ));
         let bt_dir = config
             .bt_session_dir
             .clone()
@@ -524,6 +717,11 @@ impl DownloadManager {
             global_limiter,
             use_server_time_flag,
             disk_cache_mb,
+            auto_p2sp_flag,
+            target_bw_mbps,
+            adaptive_threads_flag,
+            adaptive_max_threads,
+            learned_peak_bps: 4 * 1024 * 1024,
             tasks: tasks_map,
             active: HashMap::new(),
             event_tx,
@@ -755,6 +953,34 @@ impl DownloadManager {
                 self.config.disk_cache_mb = clamped;
                 self.disk_cache_mb.store(clamped, Ordering::Relaxed);
             }
+            UiCommand::UpdateAutoP2spConfig {
+                enabled,
+                target_bandwidth_mbps,
+            } => {
+                let clamped_bw = target_bandwidth_mbps.min(MAX_TARGET_BANDWIDTH_MBPS);
+                self.config.auto_p2sp_accelerate = enabled;
+                self.config.target_bandwidth_mbps = clamped_bw;
+                self.auto_p2sp_flag.store(enabled, Ordering::Relaxed);
+                self.target_bw_mbps.store(clamped_bw, Ordering::Relaxed);
+            }
+            UiCommand::UpdateAdaptiveThreadConfig {
+                enabled,
+                max_threads,
+            } => {
+                let clamped_max = max_threads
+                    .clamp(MIN_ADAPTIVE_MAX_THREADS, MAX_ADAPTIVE_MAX_THREADS);
+                self.config.adaptive_threads = enabled;
+                self.config.adaptive_max_threads = clamped_max;
+                self.adaptive_threads_flag.store(enabled, Ordering::Relaxed);
+                self.adaptive_max_threads.store(clamped_max, Ordering::Relaxed);
+                if enabled {
+                    for rt in self.active.values() {
+                        if let Some(ref ctrl) = rt.adaptive_ctrl {
+                            ctrl.refresh_cap_with_global_max(clamped_max);
+                        }
+                    }
+                }
+            }
             UiCommand::UpdateTaskSpeedLimit { id, limit_bps } => {
                 if let Some(task) = self.tasks.get_mut(&id) {
                     task.speed_limit_bps = limit_bps;
@@ -972,6 +1198,21 @@ impl DownloadManager {
             None => (None, None),
         };
 
+        let global_adaptive = self.adaptive_threads_flag.load(Ordering::Relaxed);
+        let global_max = self
+            .adaptive_max_threads
+            .load(Ordering::Relaxed)
+            .clamp(MIN_ADAPTIVE_MAX_THREADS, MAX_ADAPTIVE_MAX_THREADS);
+        let auto_threads = match req.auto_threads {
+            Some(v) => v,
+            None => global_adaptive && req.max_threads.is_none(),
+        };
+        let resolved_max_threads = if auto_threads {
+            req.max_threads.unwrap_or(global_max).clamp(1, 32)
+        } else {
+            req.max_threads.unwrap_or(8).clamp(1, 32)
+        };
+
         let task = DownloadTask {
             id: Uuid::new_v4(),
             url: trimmed_url,
@@ -983,7 +1224,7 @@ impl DownloadManager {
             downloaded_size: 0,
             status: initial_status,
             accept_ranges: matches!(protocol, ProtocolKind::BitTorrent | ProtocolKind::Ed2k),
-            max_threads: req.max_threads.unwrap_or(8).clamp(1, 32),
+            max_threads: resolved_max_threads,
             etag: None,
             last_modified: None,
             headers: req.headers,
@@ -998,6 +1239,7 @@ impl DownloadManager {
             uploaded_size: 0,
             elapsed_ms: 0,
             bt_only_files,
+            auto_threads,
         };
 
         self.storage.upsert_task(&task)?;
@@ -1201,6 +1443,9 @@ impl DownloadManager {
             task_snapshot.speed_limit_bps,
         );
 
+        let p2sp_trigger = CancelToken::new();
+        let dynamic_peers = Arc::new(AtomicU32::new(0));
+
         self.active.insert(
             task_id,
             ActiveRuntime {
@@ -1213,11 +1458,19 @@ impl DownloadManager {
                     task_snapshot.downloaded_size,
                 ),
                 transfer_started_at: None,
+                p2sp_trigger: p2sp_trigger.clone(),
+                p2sp_triggered: false,
+                under_bandwidth_since: None,
+                dynamic_peers: Arc::clone(&dynamic_peers),
+                adaptive_ctrl: None,
+                aimd: AimdState::default(),
             },
         );
 
         let client_pool = self.client_pool.clone();
         let disk_cache_mb = self.disk_cache_mb.load(Ordering::Relaxed);
+        let auto_p2sp_enabled = self.auto_p2sp_flag.load(Ordering::Relaxed);
+        let adaptive_max_threads = Arc::clone(&self.adaptive_max_threads);
         let bt_mgr = self.bt_mgr.clone();
         let torrents_cache_dir = self.torrents_cache_dir();
         let storage = self.storage.clone();
@@ -1232,6 +1485,12 @@ impl DownloadManager {
         let effective_limit = task_snapshot
             .speed_limit_bps
             .or(self.config.global_speed_limit_bps);
+        let bt_p2sp_ctx = auto_p2sp_enabled.then(|| BtP2spAssistConfig {
+            trigger: p2sp_trigger.clone(),
+            client_pool: client_pool.clone(),
+            limiter: limiter.clone(),
+        });
+        let socks_proxy_for_http = proxy.bt_socks5_proxy_url();
 
         let ytdlp_progress = if task_snapshot.protocol == ProtocolKind::YtDlp {
             let p = SharedYtDlpProgress::new();
@@ -1251,6 +1510,7 @@ impl DownloadManager {
                     torrents_cache_dir,
                     disk_cache_mb,
                     task_snapshot,
+                    bt_p2sp_ctx,
                     cancel_token,
                     event_tx,
                     self_tx,
@@ -1263,9 +1523,11 @@ impl DownloadManager {
                     task_snapshot,
                     limiter,
                     disk_cache_mb,
-                    proxy.bt_socks5_proxy_url(),
+                    socks_proxy_for_http,
                     ed2k_config,
                     use_server_time_flag,
+                    adaptive_max_threads.load(Ordering::Relaxed),
+                    auto_p2sp_enabled.then_some(p2sp_trigger),
                     cancel_token,
                     event_tx,
                     self_tx,
@@ -1289,11 +1551,17 @@ impl DownloadManager {
             } else {
                 run_task_lifecycle(
                     client_pool,
+                    bt_mgr,
+                    ed2k_config,
+                    socks_proxy_for_http,
                     storage,
                     task_snapshot,
                     limiter,
                     disk_cache_mb,
                     use_server_time_flag,
+                    auto_p2sp_enabled.then_some(p2sp_trigger),
+                    dynamic_peers,
+                    adaptive_max_threads,
                     cancel_token,
                     event_tx,
                     self_tx,
@@ -1318,6 +1586,7 @@ impl DownloadManager {
                 bt_info_hash,
                 segments,
                 progress_src,
+                adaptive_ctrl,
             } => {
                 let (downloaded, _) = progress_src.current_snapshot();
                 let downloaded = if downloaded > 0 {
@@ -1328,6 +1597,8 @@ impl DownloadManager {
                 let mut reset_elapsed = false;
                 if let Some(rt) = self.active.get_mut(&task_id) {
                     rt.progress_src = progress_src;
+                    rt.adaptive_ctrl = adaptive_ctrl;
+                    rt.aimd = AimdState::default();
                     rt.speed_estimator.reset(Instant::now(), downloaded);
                     if rt.transfer_started_at.is_none() {
                         rt.transfer_started_at = Some(Instant::now());
@@ -1537,11 +1808,51 @@ impl DownloadManager {
                         task.total_size = bt_total;
                     }
                 }
+            } else {
+                let dyn_p = rt.dynamic_peers.load(Ordering::Relaxed);
+                if dyn_p > 0 {
+                    connected_peers = Some(dyn_p);
+                }
             }
 
             let total_size = self.tasks.get(&task_id).and_then(|t| t.total_size);
+            let task_status = self.tasks.get(&task_id).map(|t| t.status);
+            let task_limit = self.tasks.get(&task_id).and_then(|t| t.speed_limit_bps);
             if let Some(task) = self.tasks.get_mut(&task_id) {
                 task.downloaded_size = downloaded;
+            }
+
+            // 低速未跑满带宽检测与全协议 P2SP 自动寻源触发
+            if self.auto_p2sp_flag.load(Ordering::Relaxed)
+                && !rt.p2sp_triggered
+                && task_status == Some(TaskStatus::Downloading)
+                && total_size.is_some_and(|t| t.saturating_sub(downloaded) >= 256 * 1024)
+            {
+                let cfg_mbps = self.target_bw_mbps.load(Ordering::Relaxed);
+                let ref_bps = if cfg_mbps > 0 {
+                    u64::from(cfg_mbps) * 125_000
+                } else {
+                    self.learned_peak_bps
+                };
+                let effective_cap = match (self.config.global_speed_limit_bps, task_limit) {
+                    (Some(g), Some(l)) => Some(g.min(l)),
+                    (Some(g), None) => Some(g),
+                    (None, Some(l)) => Some(l),
+                    (None, None) => None,
+                };
+                let capped_by_limiter =
+                    effective_cap.is_some_and(|cap| cap > 0 && speed_bps >= (cap * 85) / 100);
+                let threshold_bps = ref_bps / 2;
+
+                if !capped_by_limiter && speed_bps < threshold_bps {
+                    let since = *rt.under_bandwidth_since.get_or_insert(now);
+                    if now.saturating_duration_since(since) >= self.config.p2sp_trigger_delay {
+                        rt.p2sp_triggered = true;
+                        rt.p2sp_trigger.cancel();
+                    }
+                } else {
+                    rt.under_bandwidth_since = None;
+                }
             }
 
             let eta_seconds = if let Some((yt_speed, yt_eta)) = yt_extra {
@@ -1563,6 +1874,11 @@ impl DownloadManager {
 
             global_bps = global_bps.saturating_add(speed_bps);
 
+            let (active_threads, target_threads) = match &rt.adaptive_ctrl {
+                Some(ctrl) => (Some(ctrl.live_workers()), Some(ctrl.desired_workers())),
+                None => (None, None),
+            };
+
             snapshots.push(TaskProgressRuntime {
                 task_id,
                 downloaded_size: downloaded,
@@ -1570,9 +1886,121 @@ impl DownloadManager {
                 speed_bps,
                 upload_speed_bps,
                 connected_peers,
+                active_threads,
+                target_threads,
                 eta_seconds,
                 segments,
             });
+        }
+
+        if global_bps > self.learned_peak_bps {
+            self.learned_peak_bps = global_bps;
+        }
+
+        // 执行自适应并发线程 AIMD 评估（拥塞收缩、边际收益止损、带宽余量扩容）
+        let global_adaptive_on = self.adaptive_threads_flag.load(Ordering::Relaxed);
+        let global_max_thr = self
+            .adaptive_max_threads
+            .load(Ordering::Relaxed)
+            .clamp(MIN_ADAPTIVE_MAX_THREADS, MAX_ADAPTIVE_MAX_THREADS);
+        let cfg_bw_mbps = self.target_bw_mbps.load(Ordering::Relaxed);
+        let learned_peak_bps = self.learned_peak_bps;
+        let eval_interval = self.config.adaptive_eval_interval;
+        let global_limit = self.config.global_speed_limit_bps;
+        for snap in &mut snapshots {
+            let Some(rt) = self.active.get_mut(&snap.task_id) else {
+                continue;
+            };
+            let Some(ctrl) = rt.adaptive_ctrl.as_ref().cloned() else {
+                continue;
+            };
+            if !ctrl.is_enabled() {
+                continue;
+            }
+            let Some(task) = self.tasks.get(&snap.task_id) else {
+                continue;
+            };
+            if task.status != TaskStatus::Downloading {
+                continue;
+            }
+            if global_adaptive_on {
+                ctrl.refresh_cap_with_global_max(global_max_thr);
+            }
+            let remaining_bytes = snap
+                .total_size
+                .map(|t| t.saturating_sub(snap.downloaded_size))
+                .unwrap_or(0);
+            let has_splittable_work = match &rt.progress_src {
+                ProgressSource::Segmented(tbl) => tbl.has_unclaimed_or_splittable_work(),
+                _ => false,
+            };
+            let effective_cap = match (global_limit, task.speed_limit_bps) {
+                (Some(g), Some(l)) => Some(g.min(l)),
+                (Some(g), None) => Some(g),
+                (None, Some(l)) => Some(l),
+                (None, None) => None,
+            };
+            let limiter_saturated = !global_adaptive_on
+                || global_limit.is_some_and(|g| g > 0 && global_bps >= (g * 85) / 100)
+                || effective_cap.is_some_and(|cap| cap > 0 && snap.speed_bps >= (cap * 85) / 100);
+
+            let decision = rt.aimd.evaluate(
+                now,
+                eval_interval,
+                ctrl.desired_workers(),
+                ctrl.max_cap(),
+                ctrl.healthy_mirrors(),
+                ctrl.congestion_events(),
+                ctrl.last_congestion_code(),
+                snap.speed_bps,
+                global_bps,
+                cfg_bw_mbps,
+                learned_peak_bps,
+                limiter_saturated,
+                remaining_bytes,
+                has_splittable_work,
+                snap.eta_seconds,
+            );
+            match decision {
+                AimdDecision::Hold => {}
+                AimdDecision::ScaleUp { from, to, max_cap } => {
+                    ctrl.set_desired_workers(to);
+                    snap.target_threads = Some(to);
+                    let _ = self.event_tx.send(EngineEvent::WorkerLog {
+                        task_id: snap.task_id,
+                        worker_id: 0,
+                        timestamp: Utc::now().timestamp_millis(),
+                        level: LogLevel::Info,
+                        message: format!(
+                            "动态线程调度：按带宽余量自动扩容并发线程 {from} -> {to} (上限 {max_cap})"
+                        ),
+                    });
+                }
+                AimdDecision::LockPlateau { locked_at } => {
+                    let _ = self.event_tx.send(EngineEvent::WorkerLog {
+                        task_id: snap.task_id,
+                        worker_id: 0,
+                        timestamp: Utc::now().timestamp_millis(),
+                        level: LogLevel::Info,
+                        message: format!(
+                            "动态线程调度：扩容边际提速已见顶 (< 5%)，锁定当前最优并发 {locked_at} 线程"
+                        ),
+                    });
+                }
+                AimdDecision::CongestionBackoff { from, to, code } => {
+                    ctrl.set_desired_workers(to);
+                    snap.target_threads = Some(to);
+                    let _ = self.event_tx.send(EngineEvent::WorkerLog {
+                        task_id: snap.task_id,
+                        worker_id: 0,
+                        timestamp: Utc::now().timestamp_millis(),
+                        level: LogLevel::Warn,
+                        message: format!(
+                            "动态线程调度：检测到拥塞/限流信号 ({code})，乘性收缩并发线程 {from} -> {to}"
+                        ),
+                    });
+                }
+            }
         }
 
         let _ = self.event_tx.send(EngineEvent::TickSnapshot {
@@ -1618,6 +2046,7 @@ async fn run_bt_task_lifecycle(
     torrents_cache_dir: PathBuf,
     disk_cache_mb: u32,
     task: DownloadTask,
+    p2sp_ctx: Option<BtP2spAssistConfig>,
     cancel_token: CancelToken,
     event_tx: UnboundedSender<EngineEvent>,
     self_tx: UnboundedSender<ManagerEnvelope>,
@@ -1634,6 +2063,7 @@ async fn run_bt_task_lifecycle(
         disk_cache_mb,
         task.clone(),
         Arc::clone(&bt_progress),
+        p2sp_ctx,
         event_tx,
         cancel_token,
         move |resolved: BtResolvedMeta| {
@@ -1651,6 +2081,7 @@ async fn run_bt_task_lifecycle(
                 bt_info_hash: Some(resolved.info_hash),
                 segments: snap.segments,
                 progress_src: ProgressSource::BitTorrent(progress_for_cb),
+                adaptive_ctrl: None,
             }));
         },
     )
@@ -1725,6 +2156,8 @@ async fn run_ed2k_task_lifecycle(
     socks_proxy: Option<String>,
     ed2k_config: Option<Ed2kRuntimeConfig>,
     use_server_time_flag: Arc<AtomicBool>,
+    adaptive_max_threads: u8,
+    p2sp_trigger: Option<CancelToken>,
     cancel_token: CancelToken,
     event_tx: UnboundedSender<EngineEvent>,
     self_tx: UnboundedSender<ManagerEnvelope>,
@@ -1753,7 +2186,19 @@ async fn run_ed2k_task_lifecycle(
     let segments = if is_resuming {
         existing_segments
     } else {
-        plan_initial_segments(link.file_size, true, task.max_threads)
+        let initial_segs_n = if task.auto_threads {
+            compute_adaptive_thread_bounds(
+                link.file_size,
+                true,
+                false,
+                1,
+                adaptive_max_threads,
+            )
+            .0
+        } else {
+            task.max_threads
+        };
+        plan_initial_segments(link.file_size, true, initial_segs_n)
     };
 
     let disk = match RandomAccessFile::open_or_create(temp_path.clone(), Some(link.file_size)).await
@@ -1789,6 +2234,7 @@ async fn run_ed2k_task_lifecycle(
             table: Arc::clone(&seg_table),
             connected_peers: Arc::clone(&connected_peers),
         },
+        adaptive_ctrl: None,
     }));
 
     if link.file_size > 0 {
@@ -1803,6 +2249,8 @@ async fn run_ed2k_task_lifecycle(
             socks_proxy,
             ed2k_config,
             connected_peers,
+            adaptive_max_threads,
+            p2sp_trigger,
             event_tx.clone(),
             cancel_token,
         )
@@ -1899,6 +2347,7 @@ async fn run_ytdlp_task_lifecycle(
         bt_info_hash: None,
         segments: Vec::new(),
         progress_src: ProgressSource::YtDlp(Arc::clone(&yt_progress)),
+        adaptive_ctrl: None,
     }));
 
     match execute_ytdlp_download(
@@ -1934,6 +2383,7 @@ async fn run_ytdlp_task_lifecycle(
                     bt_info_hash: None,
                     segments: yt_progress.snapshot().segments,
                     progress_src: ProgressSource::YtDlp(Arc::clone(&yt_progress)),
+                    adaptive_ctrl: None,
                 }));
             }
             let _ = self_tx.send(ManagerEnvelope::Internal(InternalOutcome::Finished {
@@ -1963,11 +2413,17 @@ async fn run_ytdlp_task_lifecycle(
 #[allow(clippy::too_many_arguments)]
 async fn run_task_lifecycle(
     client_pool: HttpClientPool,
+    bt_mgr: BtSessionManager,
+    ed2k_config: Option<Ed2kRuntimeConfig>,
+    socks_proxy: Option<String>,
     storage: Storage,
     mut task: DownloadTask,
     limiter: HierarchicalLimiter,
     disk_cache_mb: u32,
     use_server_time_flag: Arc<AtomicBool>,
+    p2sp_trigger: Option<CancelToken>,
+    dynamic_peers: Arc<AtomicU32>,
+    adaptive_max_threads: Arc<AtomicU8>,
     cancel_token: CancelToken,
     event_tx: UnboundedSender<EngineEvent>,
     self_tx: UnboundedSender<ManagerEnvelope>,
@@ -2034,10 +2490,49 @@ async fn run_task_lifecycle(
         .and_then(parse_server_timestamp);
 
     if let Some(total_size) = probe.total_size {
+        let initial_sources_len = 1 + task.mirror_urls.len();
+        let all_ftp_initial = {
+            let primary_is_ftp = ProtocolKind::detect(&probe.final_url) == ProtocolKind::Ftp;
+            primary_is_ftp
+                && task
+                    .mirror_urls
+                    .iter()
+                    .all(|m| ProtocolKind::detect(m) == ProtocolKind::Ftp)
+        };
+        let (adaptive_initial, adaptive_cap) = compute_adaptive_thread_bounds(
+            total_size,
+            probe.accept_ranges,
+            all_ftp_initial,
+            initial_sources_len,
+            adaptive_max_threads.load(Ordering::Relaxed),
+        );
+        let adaptive_ctrl = if task.auto_threads && probe.accept_ranges {
+            AdaptiveThreadControl::new_adaptive(
+                total_size,
+                probe.accept_ranges,
+                adaptive_initial,
+                adaptive_cap,
+                initial_sources_len.clamp(1, u8::MAX as usize) as u8,
+                all_ftp_initial,
+            )
+        } else {
+            let fixed = if probe.accept_ranges {
+                task.max_threads.clamp(1, 32)
+            } else {
+                1
+            };
+            AdaptiveThreadControl::new_fixed(fixed)
+        };
+
         let segments = if is_resuming && !remote_changed && probe.accept_ranges {
             existing_segments
         } else {
-            plan_initial_segments(total_size, probe.accept_ranges, task.max_threads)
+            let plan_threads = if task.auto_threads {
+                adaptive_initial
+            } else {
+                task.max_threads
+            };
+            plan_initial_segments(total_size, probe.accept_ranges, plan_threads)
         };
 
         let disk = match RandomAccessFile::open_or_create(temp_path.clone(), Some(total_size)).await
@@ -2077,9 +2572,27 @@ async fn run_task_lifecycle(
             bt_info_hash: None,
             segments: normalized_segs,
             progress_src: ProgressSource::Segmented(Arc::clone(&seg_table)),
+            adaptive_ctrl: Some(Arc::clone(&adaptive_ctrl)),
         }));
 
         if total_size > 0 {
+            let p2sp_ctx = p2sp_trigger.map(|trigger| crate::p2sp::HttpP2spAssistConfig {
+                task_id: task.id,
+                trigger,
+                bt_mgr,
+                ed2k_config,
+                socks_proxy,
+                initial_hints: probe.p2sp_hints.clone(),
+                orig_url: task.url.clone(),
+                final_url: task.final_url.clone().unwrap_or_else(|| task.url.clone()),
+                file_name: task.file_name.clone(),
+                total_size,
+                expected_sha256: task
+                    .expected_checksum
+                    .as_ref()
+                    .and_then(|(algo, h)| (*algo == ChecksumAlgo::Sha256).then(|| h.clone())),
+                dynamic_peers,
+            });
             let dl_res = execute_segmented_download(
                 client_pool,
                 task.clone(),
@@ -2087,6 +2600,9 @@ async fn run_task_lifecycle(
                 disk,
                 limiter,
                 disk_cache_mb,
+                p2sp_ctx,
+                adaptive_ctrl,
+                adaptive_max_threads,
                 event_tx.clone(),
                 cancel_token,
             )
@@ -2152,6 +2668,7 @@ async fn run_task_lifecycle(
             bt_info_hash: None,
             segments: Vec::new(),
             progress_src: ProgressSource::UnknownSize(Arc::clone(&counter)),
+            adaptive_ctrl: None,
         }));
 
         match execute_unknown_size_download(
@@ -2627,6 +3144,7 @@ mod tests {
             uploaded_size: 0,
             elapsed_ms: 0,
             bt_only_files: None,
+            auto_threads: false,
         };
 
         delete_task_disk_files(&task, None);
@@ -2677,6 +3195,61 @@ mod tests {
         assert!(
             final_eta_bps >= 1_200_000 && final_eta_bps <= 2_800_000,
             "ETA 速度应靠近真实均值 2 MB/s，实际={final_eta_bps}"
+        );
+    }
+
+    #[test]
+    fn test_aimd_marginal_gain_plateau_and_congestion_backoff() {
+        let t0 = Instant::now();
+        let interval = Duration::from_secs(2);
+        let mut aimd = AimdState::default();
+
+        // 首次评估仅建立基准时间
+        assert_eq!(
+            aimd.evaluate(t0, interval, 4, 12, 1, 0, 0, 1_000_000, 1_000_000, 100, 4_000_000, false, 20_000_000, true, Some(20)),
+            AimdDecision::Hold
+        );
+
+        // 带宽未饱和且有剩余字节 -> 扩容 (global 1MB/s < 100Mbps/3 ≈ 4.16MB/s 且 cap >= 12 -> +4)
+        assert_eq!(
+            aimd.evaluate(t0 + interval, interval, 4, 12, 1, 0, 0, 1_000_000, 1_000_000, 100, 4_000_000, false, 20_000_000, true, Some(20)),
+            AimdDecision::ScaleUp { from: 4, to: 8, max_cap: 12 }
+        );
+
+        // 边际提速仅 +2% (<5%) 一次 -> 仍继续试探一次
+        assert_eq!(
+            aimd.evaluate(t0 + interval * 2, interval, 8, 12, 1, 0, 0, 1_020_000, 1_020_000, 100, 4_000_000, false, 18_000_000, true, Some(18)),
+            AimdDecision::ScaleUp { from: 8, to: 12, max_cap: 12 }
+        );
+
+        // 连续第二次边际提速 <5% -> 锁定平台期
+        assert_eq!(
+            aimd.evaluate(t0 + interval * 3, interval, 12, 12, 1, 0, 0, 1_030_000, 1_030_000, 100, 4_000_000, false, 15_000_000, true, Some(15)),
+            AimdDecision::LockPlateau { locked_at: 12 }
+        );
+
+        // 平台期锁定期间不再扩容
+        assert_eq!(
+            aimd.evaluate(t0 + interval * 4, interval, 6, 12, 1, 0, 0, 1_030_000, 1_030_000, 100, 4_000_000, false, 15_000_000, true, Some(15)),
+            AimdDecision::Hold
+        );
+
+        // 热注入新镜像源 -> 自动解锁继续扩容
+        assert_eq!(
+            aimd.evaluate(t0 + interval * 5, interval, 6, 12, 2, 0, 0, 1_030_000, 1_030_000, 100, 4_000_000, false, 15_000_000, true, Some(15)),
+            AimdDecision::ScaleUp { from: 6, to: 10, max_cap: 12 }
+        );
+
+        // 收到 HTTP 429 拥塞信号 -> 立即乘性减半并进入冷却期
+        assert_eq!(
+            aimd.evaluate(t0 + interval * 5 + Duration::from_millis(200), interval, 10, 12, 2, 1, 429, 1_500_000, 1_500_000, 100, 4_000_000, false, 14_000_000, true, Some(10)),
+            AimdDecision::CongestionBackoff { from: 10, to: 5, code: 429 }
+        );
+
+        // 冷却期内保持不扩容
+        assert_eq!(
+            aimd.evaluate(t0 + interval * 6, interval, 5, 12, 2, 1, 429, 1_500_000, 1_500_000, 100, 4_000_000, false, 14_000_000, true, Some(10)),
+            AimdDecision::Hold
         );
     }
 }

@@ -242,6 +242,8 @@ pub struct DownloadTask {
     pub elapsed_ms: u64,
     #[serde(default)]
     pub bt_only_files: Option<Vec<usize>>,
+    #[serde(default)]
+    pub auto_threads: bool,
 }
 
 impl DownloadTask {
@@ -673,9 +675,17 @@ pub const MAX_EXTRA_BT_TRACKERS: usize = 256;
 pub const DEFAULT_DISK_CACHE_MB: u32 = 32;
 pub const MIN_DISK_CACHE_MB: u32 = 4;
 pub const MAX_DISK_CACHE_MB: u32 = 512;
+pub const MAX_TARGET_BANDWIDTH_MBPS: u32 = 10_000;
+pub const DEFAULT_ADAPTIVE_MAX_THREADS: u8 = 32;
+pub const MIN_ADAPTIVE_MAX_THREADS: u8 = 4;
+pub const MAX_ADAPTIVE_MAX_THREADS: u8 = 32;
 
 fn default_disk_cache_mb() -> u32 {
     DEFAULT_DISK_CACHE_MB
+}
+
+fn default_adaptive_max_threads() -> u8 {
+    DEFAULT_ADAPTIVE_MAX_THREADS
 }
 
 /// 内置默认 eD2k 服务器地址（默认直接展示在全局设置文本框中，可自由增删或清空）
@@ -1162,6 +1172,14 @@ pub struct AppPreferences {
     #[serde(default = "default_disk_cache_mb")]
     pub disk_cache_mb: u32,
     #[serde(default = "default_true")]
+    pub auto_p2sp_accelerate: bool,
+    #[serde(default)]
+    pub target_bandwidth_mbps: u32,
+    #[serde(default = "default_true")]
+    pub adaptive_threads: bool,
+    #[serde(default = "default_adaptive_max_threads")]
+    pub adaptive_max_threads: u8,
+    #[serde(default = "default_true")]
     pub browser_intercept_enabled: bool,
     #[serde(default)]
     pub browser_silent_download: bool,
@@ -1335,6 +1353,10 @@ impl Default for AppPreferences {
             show_dropzone: true,
             global_speed_limit_bps: None,
             disk_cache_mb: DEFAULT_DISK_CACHE_MB,
+            auto_p2sp_accelerate: true,
+            target_bandwidth_mbps: 0,
+            adaptive_threads: true,
+            adaptive_max_threads: DEFAULT_ADAPTIVE_MAX_THREADS,
             browser_intercept_enabled: true,
             browser_silent_download: false,
             browser_min_size_mb: 0,
@@ -1389,6 +1411,10 @@ mod tests {
         assert!(prefs.clipboard_monitoring);
         assert!(prefs.show_dropzone);
         assert_eq!(prefs.disk_cache_mb, DEFAULT_DISK_CACHE_MB);
+        assert!(prefs.auto_p2sp_accelerate);
+        assert_eq!(prefs.target_bandwidth_mbps, 0);
+        assert!(prefs.adaptive_threads);
+        assert_eq!(prefs.adaptive_max_threads, DEFAULT_ADAPTIVE_MAX_THREADS);
         assert_eq!(prefs.global_speed_limit_bps, None);
         assert!(prefs.browser_intercept_enabled);
         assert!(!prefs.browser_silent_download);

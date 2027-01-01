@@ -187,7 +187,107 @@ async fn probe_on_connected_stream<T: TokioTlsStream + Send + 'static>(
         accept_ranges: supports_rest,
         etag: None,
         last_modified,
+        p2sp_hints: Default::default(),
     })
+}
+
+/// 按偏移精确拉取 FTP / FTPS 指定长度字节切片（供 P2SP 4KB 重叠校验与 BT WebSeed 桥接使用）
+pub async fn fetch_ftp_range_bytes(
+    raw_url: &str,
+    start_offset: u64,
+    len: usize,
+    cancel_token: &CancelToken,
+) -> CoreResult<Vec<u8>> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let target = ParsedFtpTarget::parse(raw_url)?;
+    let addr = target.connect_addr();
+
+    if target.is_ftps {
+        let connector = build_ftps_connector()?;
+        let ftp = tokio::select! {
+            _ = cancel_token.cancelled() => return Err(CoreError::Cancelled),
+            r = AsyncRustlsFtpStream::connect(&addr) => {
+                r.map_err(|e| CoreError::Ftp(format!("连接 FTPS {addr} 失败: {e}")))?
+            }
+        };
+        let mut secure_ftp = tokio::select! {
+            _ = cancel_token.cancelled() => return Err(CoreError::Cancelled),
+            r = ftp.into_secure(connector, &target.host) => {
+                r.map_err(|e| CoreError::Ftp(format!("FTPS TLS 握手失败: {e}")))?
+            }
+        };
+        fetch_range_on_stream(&mut secure_ftp, &target, start_offset, len, cancel_token).await
+    } else {
+        let mut ftp = tokio::select! {
+            _ = cancel_token.cancelled() => return Err(CoreError::Cancelled),
+            r = AsyncFtpStream::connect(&addr) => {
+                r.map_err(|e| CoreError::Ftp(format!("连接 FTP {addr} 失败: {e}")))?
+            }
+        };
+        fetch_range_on_stream(&mut ftp, &target, start_offset, len, cancel_token).await
+    }
+}
+
+async fn fetch_range_on_stream<T: TokioTlsStream + Unpin + Send + 'static>(
+    ftp: &mut ImplAsyncFtpStream<T>,
+    target: &ParsedFtpTarget,
+    start_offset: u64,
+    len: usize,
+    cancel_token: &CancelToken,
+) -> CoreResult<Vec<u8>> {
+    ftp.set_passive_nat_workaround(true);
+    tokio::select! {
+        _ = cancel_token.cancelled() => return Err(CoreError::Cancelled),
+        r = ftp.login(&target.username, &target.password) => {
+            r.map_err(|e| CoreError::Ftp(format!("FTP 登录失败: {e}")))?;
+        }
+    }
+    tokio::select! {
+        _ = cancel_token.cancelled() => return Err(CoreError::Cancelled),
+        r = ftp.transfer_type(FileType::Binary) => {
+            r.map_err(|e| CoreError::Ftp(format!("FTP TYPE I 失败: {e}")))?;
+        }
+    }
+    if start_offset > 0 {
+        let off = usize::try_from(start_offset)
+            .map_err(|_| CoreError::Ftp("FTP 偏移超出平台 usize 范围".into()))?;
+        ftp.resume_transfer(off)
+            .await
+            .map_err(|e| CoreError::Ftp(format!("设置 FTP REST 偏移失败: {e}")))?;
+    }
+    let mut data_stream = tokio::select! {
+        _ = cancel_token.cancelled() => return Err(CoreError::Cancelled),
+        r = ftp.retr_as_stream(&target.remote_path) => {
+            r.map_err(|e| CoreError::Ftp(format!("FTP RETR '{}' 失败: {e}", target.remote_path)))?
+        }
+    };
+
+    let mut out = vec![0u8; len];
+    let mut pos = 0usize;
+    while pos < len {
+        let n = tokio::select! {
+            _ = cancel_token.cancelled() => return Err(CoreError::Cancelled),
+            r = tokio::time::timeout(FTP_STALL_TIMEOUT, data_stream.read(&mut out[pos..])) => {
+                match r {
+                    Ok(Ok(sz)) => sz,
+                    Ok(Err(e)) => return Err(CoreError::Io(e)),
+                    Err(_) => return Err(CoreError::Ftp("FTP 读取分片超时".into())),
+                }
+            }
+        };
+        if n == 0 {
+            return Err(CoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "FTP 分片读取提前结束",
+            )));
+        }
+        pos += n;
+    }
+    drop(data_stream);
+    let _ = ftp.quit().await;
+    Ok(out)
 }
 
 /// 使用 FTP `REST <offset>` + `RETR` 下载单个分片区间（支持中途被其他线程动态对半窃取后提前断流）

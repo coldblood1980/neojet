@@ -62,6 +62,10 @@ pub fn launch_background_engine() -> Result<BootstrappedEngine> {
     let dl_dir_for_cfg = preferences.default_save_dir.clone();
     let speed_limit_for_cfg = preferences.global_speed_limit_bps;
     let disk_cache_mb_for_cfg = preferences.disk_cache_mb;
+    let auto_p2sp_for_cfg = preferences.auto_p2sp_accelerate;
+    let target_bw_mbps_for_cfg = preferences.target_bandwidth_mbps;
+    let adaptive_threads_for_cfg = preferences.adaptive_threads;
+    let adaptive_max_threads_for_cfg = preferences.adaptive_max_threads;
     let proxy_for_cfg = preferences.proxy.clone();
     let ytdlp_for_cfg = preferences.ytdlp_path.clone();
     let ffmpeg_for_cfg = preferences.ffmpeg_path.clone();
@@ -108,6 +112,12 @@ pub fn launch_background_engine() -> Result<BootstrappedEngine> {
                     app_data_dir: Some(data_dir_for_cfg),
                     use_server_time: use_server_time_for_cfg,
                     disk_cache_mb: disk_cache_mb_for_cfg,
+                    auto_p2sp_accelerate: auto_p2sp_for_cfg,
+                    target_bandwidth_mbps: target_bw_mbps_for_cfg,
+                    p2sp_trigger_delay: std::time::Duration::from_secs(6),
+                    adaptive_threads: adaptive_threads_for_cfg,
+                    adaptive_max_threads: adaptive_max_threads_for_cfg,
+                    adaptive_eval_interval: std::time::Duration::from_millis(2500),
                 };
 
                 match DownloadManager::spawn(storage_for_mgr, cfg) {

@@ -15,7 +15,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use neojet_core::{
     AppPreferences, AppThemeMode, BtTrackerSubscription, CloseWindowAction, CustomProxyScheme,
-    MAX_DISK_CACHE_MB, MIN_DISK_CACHE_MB, PostCompleteAction, ProxyMode, ProxySettings,
+    MAX_ADAPTIVE_MAX_THREADS, MAX_DISK_CACHE_MB, MAX_TARGET_BANDWIDTH_MBPS,
+    MIN_ADAPTIVE_MAX_THREADS, MIN_DISK_CACHE_MB, PostCompleteAction, ProxyMode, ProxySettings,
     YtDlpEnvStatus, default_ed2k_nodes_dat_urls_text, default_ed2k_server_met_urls_text,
     default_ed2k_servers_text, normalize_multiline_entries, parse_browser_blacklist_multiline,
     parse_custom_trackers_multiline, parse_ed2k_servers_multiline, parse_http_urls_multiline,
@@ -23,6 +24,9 @@ use neojet_core::{
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
+
+const NEOJET_VERSION: &str = env!("CARGO_PKG_VERSION");
+const NEOJET_GITHUB_URL: &str = "https://github.com/coldblood1980/neojet";
 
 /// 全窗口内嵌式「Neojet 全局设置」页面，集中管理软件全部设置项
 pub struct SettingsPage {
@@ -32,9 +36,11 @@ pub struct SettingsPage {
     // 表单草稿输入框
     max_conc_input: Entity<InputState>,
     def_threads_input: Entity<InputState>,
+    adaptive_max_threads_input: Entity<InputState>,
     def_dir_input: Entity<InputState>,
     speed_limit_kbps_input: Entity<InputState>,
     disk_cache_mb_input: Entity<InputState>,
+    target_bw_mbps_input: Entity<InputState>,
     proxy_host_input: Entity<InputState>,
     proxy_port_input: Entity<InputState>,
     proxy_user_input: Entity<InputState>,
@@ -81,6 +87,11 @@ impl SettingsPage {
                 .placeholder("1 ~ 32")
                 .default_value(current.default_threads_per_task.to_string())
         });
+        let adaptive_max_threads_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("4 ~ 32（默认 32）")
+                .default_value(current.adaptive_max_threads.to_string())
+        });
         let def_dir_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("默认下载保存目录")
@@ -95,6 +106,15 @@ impl SettingsPage {
             InputState::new(window, cx)
                 .placeholder("4 ~ 512 MB（默认 32）")
                 .default_value(current.disk_cache_mb.to_string())
+        });
+        let target_bw_mbps_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("0 或留空表示自动学习本机峰值带宽")
+                .default_value(if current.target_bandwidth_mbps == 0 {
+                    String::new()
+                } else {
+                    current.target_bandwidth_mbps.to_string()
+                })
         });
 
         let proxy_host_input = cx.new(|cx| {
@@ -217,9 +237,11 @@ impl SettingsPage {
             loaded_epoch,
             max_conc_input,
             def_threads_input,
+            adaptive_max_threads_input,
             def_dir_input,
             speed_limit_kbps_input,
             disk_cache_mb_input,
+            target_bw_mbps_input,
             proxy_host_input,
             proxy_port_input,
             proxy_user_input,
@@ -257,6 +279,8 @@ impl SettingsPage {
             .update(cx, |s, cx| s.set_value(p.max_concurrent_tasks.to_string(), window, cx));
         self.def_threads_input
             .update(cx, |s, cx| s.set_value(p.default_threads_per_task.to_string(), window, cx));
+        self.adaptive_max_threads_input
+            .update(cx, |s, cx| s.set_value(p.adaptive_max_threads.to_string(), window, cx));
         self.def_dir_input.update(cx, |s, cx| {
             s.set_value(p.default_save_dir.to_string_lossy().into_owned(), window, cx)
         });
@@ -265,6 +289,17 @@ impl SettingsPage {
         });
         self.disk_cache_mb_input
             .update(cx, |s, cx| s.set_value(p.disk_cache_mb.to_string(), window, cx));
+        self.target_bw_mbps_input.update(cx, |s, cx| {
+            s.set_value(
+                if p.target_bandwidth_mbps == 0 {
+                    String::new()
+                } else {
+                    p.target_bandwidth_mbps.to_string()
+                },
+                window,
+                cx,
+            )
+        });
         self.proxy_host_input
             .update(cx, |s, cx| s.set_value(p.proxy.host.clone(), window, cx));
         self.proxy_port_input
@@ -328,11 +363,19 @@ impl SettingsPage {
         self.max_conc_input.read(cx).value().trim() != p.max_concurrent_tasks.to_string()
             || self.def_threads_input.read(cx).value().trim()
                 != p.default_threads_per_task.to_string()
+            || self.adaptive_max_threads_input.read(cx).value().trim()
+                != p.adaptive_max_threads.to_string()
             || self.def_dir_input.read(cx).value().trim()
                 != p.default_save_dir.to_string_lossy().as_ref()
             || self.speed_limit_kbps_input.read(cx).value().trim()
                 != format_speed_limit_kbps(p.global_speed_limit_bps)
             || self.disk_cache_mb_input.read(cx).value().trim() != p.disk_cache_mb.to_string()
+            || self.target_bw_mbps_input.read(cx).value().trim()
+                != (if p.target_bandwidth_mbps == 0 {
+                    String::new()
+                } else {
+                    p.target_bandwidth_mbps.to_string()
+                })
             || self.proxy_mode != p.proxy.mode
             || self.proxy_scheme != p.proxy.scheme
             || self.proxy_host_input.read(cx).value().trim() != p.proxy.host.trim()
@@ -453,6 +496,32 @@ impl SettingsPage {
             }
         };
 
+        let adaptive_max_raw = self
+            .adaptive_max_threads_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let adaptive_max_threads = if adaptive_max_raw.is_empty() {
+            current.adaptive_max_threads
+        } else {
+            match adaptive_max_raw.parse::<u8>() {
+                Ok(n) if (MIN_ADAPTIVE_MAX_THREADS..=MAX_ADAPTIVE_MAX_THREADS).contains(&n) => n,
+                _ => {
+                    self.error_msg = Some(format!(
+                        "动态扩容最大线程上限必须是 {MIN_ADAPTIVE_MAX_THREADS} ~ {MAX_ADAPTIVE_MAX_THREADS} 之间的整数"
+                    ));
+                    self.feedback_msg = None;
+                    self.store.update(cx, |s, cx| {
+                        s.active_settings_section = SettingsSection::Download;
+                        cx.notify();
+                    });
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+
         let dir_str = self.def_dir_input.read(cx).value().trim().to_string();
         let default_save_dir = if dir_str.is_empty() {
             AppPreferences::default().default_save_dir
@@ -495,6 +564,27 @@ impl SettingsPage {
                 _ => {
                     self.error_msg = Some(format!(
                         "磁盘写缓存（内存缓冲区）必须是 {MIN_DISK_CACHE_MB} ~ {MAX_DISK_CACHE_MB} 之间的整数 (MB)"
+                    ));
+                    self.feedback_msg = None;
+                    self.store.update(cx, |s, cx| {
+                        s.active_settings_section = SettingsSection::Download;
+                        cx.notify();
+                    });
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+
+        let bw_raw = self.target_bw_mbps_input.read(cx).value().trim().to_string();
+        let target_bandwidth_mbps = if bw_raw.is_empty() || bw_raw == "0" {
+            0
+        } else {
+            match bw_raw.parse::<u32>() {
+                Ok(n) if n <= MAX_TARGET_BANDWIDTH_MBPS => n,
+                _ => {
+                    self.error_msg = Some(format!(
+                        "目标宽带带宽必须是 0 ~ {MAX_TARGET_BANDWIDTH_MBPS} 之间的整数 (Mbps，0 表示自动学习)"
                     ));
                     self.feedback_msg = None;
                     self.store.update(cx, |s, cx| {
@@ -676,6 +766,10 @@ impl SettingsPage {
             show_dropzone: current.show_dropzone,
             global_speed_limit_bps,
             disk_cache_mb,
+            auto_p2sp_accelerate: current.auto_p2sp_accelerate,
+            target_bandwidth_mbps,
+            adaptive_threads: current.adaptive_threads,
+            adaptive_max_threads,
             browser_intercept_enabled: current.browser_intercept_enabled,
             browser_silent_download: current.browser_silent_download,
             browser_min_size_mb,
@@ -865,6 +959,12 @@ impl SettingsPage {
                 "settings-nav-browser",
                 "浏览器接管",
                 IconName::Network,
+            ),
+            (
+                SettingsSection::About,
+                "settings-nav-about",
+                "关于",
+                IconName::Info,
             ),
         ];
 
@@ -1148,8 +1248,13 @@ impl SettingsPage {
         let dir_for_picker = self.def_dir_input.clone();
         let current_speed_txt = self.speed_limit_kbps_input.read(cx).value().trim().to_string();
         let current_cache_txt = self.disk_cache_mb_input.read(cx).value().trim().to_string();
+        let current_bw_txt = self.target_bw_mbps_input.read(cx).value().trim().to_string();
         let use_server_time = self.store.read(cx).preferences.use_server_time;
+        let auto_p2sp = self.store.read(cx).preferences.auto_p2sp_accelerate;
+        let adaptive_threads = self.store.read(cx).preferences.adaptive_threads;
         let store_srv_time = self.store.clone();
+        let store_p2sp = self.store.clone();
+        let store_adaptive = self.store.clone();
 
         let storage_card = section_card(
             "存储与并发调度",
@@ -1212,11 +1317,36 @@ impl SettingsPage {
                     muted,
                 )))
                 .child(div().flex_1().child(field_row(
-                    "新建任务默认线程数 (1-32)",
+                    "固定模式默认线程数 (1-32)",
                     Input::new(&self.def_threads_input),
                     muted,
                 ))),
         )
+        .child(div().w_full().h(px(1.)).bg(border))
+        .child(setting_control_row(
+            "根据文件大小与带宽动态调整任务线程数",
+            "小文件单线程低开销启动；大文件按档位与实时带宽自动扩容，边际收益见顶自动锁定，遇到 HTTP 429/503 或 FTP 421 自动收缩；切换后立即生效",
+            muted,
+            Switch::new("sw-adaptive-threads")
+                .checked(adaptive_threads)
+                .on_click(move |checked, _, cx| {
+                    let val = *checked;
+                    store_adaptive.update(cx, |s, cx| {
+                        s.preferences.adaptive_threads = val;
+                        let _ = s.storage.save_preferences(&s.preferences);
+                        let _ = s.engine.send(neojet_core::UiCommand::UpdateAdaptiveThreadConfig {
+                            enabled: val,
+                            max_threads: s.preferences.adaptive_max_threads,
+                        });
+                        cx.notify();
+                    });
+                }),
+        ))
+        .child(field_row(
+            "动态扩容最大线程上限 (4-32，保存后生效)",
+            Input::new(&self.adaptive_max_threads_input),
+            muted,
+        ))
         .child(div().w_full().h(px(1.)).bg(border))
         .child(setting_control_row(
             "创建文件时使用服务器时间",
@@ -1339,12 +1469,84 @@ impl SettingsPage {
             muted,
         ));
 
+        let bw_presets = [
+            ("自动探测（推荐）", ""),
+            ("100 Mbps", "100"),
+            ("300 Mbps", "300"),
+            ("500 Mbps", "500"),
+            ("1000 Mbps", "1000"),
+        ];
+        let mut bw_preset_row = h_flex().gap_2().flex_wrap().w_full();
+        for (idx, (label, bw_val)) in bw_presets.into_iter().enumerate() {
+            let input_ref = self.target_bw_mbps_input.clone();
+            let is_active = (bw_val.is_empty() && (current_bw_txt.is_empty() || current_bw_txt == "0"))
+                || (!bw_val.is_empty() && current_bw_txt == bw_val);
+            let target = bw_val.to_string();
+            let btn = Button::new(("bw-preset-btn", idx))
+                .small()
+                .label(label)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    input_ref.update(cx, |st, cx| {
+                        st.set_value(target.clone(), window, cx);
+                    });
+                    this.error_msg = None;
+                    this.feedback_msg = None;
+                    cx.notify();
+                }));
+            bw_preset_row = bw_preset_row.child(if is_active {
+                btn.primary()
+            } else {
+                btn.outline()
+            });
+        }
+
+        let p2sp_card = section_card(
+            "智能多源与同 Hash 跨协议加速 (P2SP)",
+            "当任务连续 6 秒未跑满目标带宽的 50% 时，自动探测 Metalink / 伴随 .torrent / 开源镜像 / eD2k 服务器同文件并经严格字节校验后并发加速（BT 自动激活 BEP-0019 WebSeed）",
+            border,
+            card_bg,
+            muted,
+        )
+        .child(setting_control_row(
+            "未跑满带宽时自动搜索同 Hash / 跨协议源加速",
+            "所有新接入源均须通过精确总大小 + 4 KB 重叠字节或 SHA-1 强校验，绝不污染原文件；开关切换立即生效",
+            muted,
+            Switch::new("sw-auto-p2sp-accel")
+                .checked(auto_p2sp)
+                .on_click(move |checked, _, cx| {
+                    let val = *checked;
+                    store_p2sp.update(cx, |s, cx| {
+                        s.preferences.auto_p2sp_accelerate = val;
+                        let _ = s.storage.save_preferences(&s.preferences);
+                        let _ = s.engine.send(neojet_core::UiCommand::UpdateAutoP2spConfig {
+                            enabled: val,
+                            target_bandwidth_mbps: s.preferences.target_bandwidth_mbps,
+                        });
+                        cx.notify();
+                    });
+                }),
+        ))
+        .child(div().w_full().h(px(1.)).bg(border))
+        .child(
+            v_flex()
+                .gap_2()
+                .w_full()
+                .child(div().text_xs().text_color(muted).child("宽带带宽基准"))
+                .child(bw_preset_row),
+        )
+        .child(field_row(
+            "自定义宽带带宽基准 (Mbps，留空或填 0 表示自动学习历史峰值；点击右上角「保存设置」生效)",
+            Input::new(&self.target_bw_mbps_input),
+            muted,
+        ));
+
         v_flex()
             .w_full()
             .max_w(px(720.))
             .gap_4()
-            .child(page_header("下载与限速", "设置默认保存路径、并发任务/线程调度、内存写缓存及全局限速", muted))
+            .child(page_header("下载与限速", "设置默认保存路径、并发任务/线程调度、内存写缓存、智能跨协议加速及全局限速", muted))
             .child(storage_card)
+            .child(p2sp_card)
             .child(cache_card)
             .child(speed_card)
     }
@@ -2788,6 +2990,223 @@ impl SettingsPage {
             .child(blacklist_card)
             .child(host_card)
     }
+
+    fn render_about_section(&self, cx: &mut Context<Self>) -> Div {
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let fg = cx.theme().foreground;
+        let primary = cx.theme().primary;
+        let card_bg = cx.theme().secondary.opacity(0.28);
+
+        let info_card = section_card(
+            "软件信息",
+            "查看当前客户端版本与核心协议引擎说明",
+            border,
+            card_bg,
+            muted,
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .gap_3()
+                .items_center()
+                .child(
+                    div()
+                        .size(px(40.))
+                        .rounded(px(10.))
+                        .bg(primary.opacity(0.14))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .child(Icon::new(IconName::Download).text_color(primary)),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(fg)
+                                .child("Neojet 多线程极速下载器"),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("致敬经典网际快车 (FlashGet) · 基于 Rust + GPUI 构建的原生多协议下载引擎"),
+                        ),
+                ),
+        )
+        .child(div().w_full().h(px(1.)).bg(border))
+        .child(
+            h_flex()
+                .w_full()
+                .gap_4()
+                .justify_between()
+                .items_center()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("软件版本"),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(fg)
+                                .child(format!("v{NEOJET_VERSION}")),
+                        ),
+                )
+                .child(
+                    div().flex_shrink_0().child(
+                        Button::new("about-copy-version-btn")
+                            .outline()
+                            .small()
+                            .icon(Icon::new(IconName::Copy))
+                            .label("复制版本号")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(format!(
+                                    "Neojet v{NEOJET_VERSION}"
+                                )));
+                                this.error_msg = None;
+                                this.feedback_msg = Some("✓ 已复制版本号到剪贴板".into());
+                                cx.notify();
+                            })),
+                    ),
+                ),
+        )
+        .child(div().w_full().h(px(1.)).bg(border))
+        .child(
+            h_flex()
+                .w_full()
+                .gap_4()
+                .items_start()
+                .child(
+                    v_flex()
+                        .w(px(180.))
+                        .flex_shrink_0()
+                        .gap_0p5()
+                        .child(div().text_xs().text_color(muted).child("开源协议"))
+                        .child(div().text_xs().text_color(fg).child("MIT License")),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(div().text_xs().text_color(muted).child("支持协议"))
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_xs()
+                                .text_color(fg)
+                                .child("HTTP / HTTPS / FTP / FTPS / BT / Magnet / eD2k / yt-dlp (MHT + P2SP)"),
+                        ),
+                ),
+        );
+
+        let github_card = section_card(
+            "开源仓库与项目主页",
+            "欢迎前往 GitHub 查看更新日志、下载最新版本或提交问题反馈",
+            border,
+            card_bg,
+            muted,
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .gap_4()
+                .justify_between()
+                .items_center()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(div().text_xs().text_color(muted).child("GitHub 主页"))
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(primary)
+                                .child(NEOJET_GITHUB_URL),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Button::new("about-copy-github-btn")
+                                .outline()
+                                .small()
+                                .icon(Icon::new(IconName::Copy))
+                                .label("复制链接")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.store
+                                        .read(cx)
+                                        .platform
+                                        .ignore_clipboard_url_once(NEOJET_GITHUB_URL.to_string());
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        NEOJET_GITHUB_URL.to_string(),
+                                    ));
+                                    this.error_msg = None;
+                                    this.feedback_msg = Some("✓ 已复制 GitHub 主页地址".into());
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("about-open-github-btn")
+                                .primary()
+                                .small()
+                                .icon(Icon::new(IconName::Globe))
+                                .label("访问 GitHub 主页")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Err(e) = open::that(NEOJET_GITHUB_URL) {
+                                        this.feedback_msg = None;
+                                        this.error_msg = Some(format!("打开浏览器失败: {e}"));
+                                    } else {
+                                        this.error_msg = None;
+                                        this.feedback_msg =
+                                            Some("已调用默认浏览器打开 GitHub 主页".into());
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        );
+
+        v_flex()
+            .w_full()
+            .max_w(px(720.))
+            .gap_4()
+            .child(page_header(
+                "关于 Neojet",
+                "查看当前软件版本信息与开源项目主页",
+                muted,
+            ))
+            .child(info_card)
+            .child(github_card)
+    }
 }
 
 impl Render for SettingsPage {
@@ -2803,6 +3222,7 @@ impl Render for SettingsPage {
             SettingsSection::Proxy => self.render_proxy_section(cx),
             SettingsSection::Streaming => self.render_streaming_section(cx),
             SettingsSection::Browser => self.render_browser_section(cx),
+            SettingsSection::About => self.render_about_section(cx),
         };
 
         v_flex()

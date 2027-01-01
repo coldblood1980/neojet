@@ -5,6 +5,7 @@ use crate::ftp_driver::{
 };
 use crate::limiter::HierarchicalLimiter;
 use crate::model::*;
+use crate::p2sp::{extract_p2sp_hints_from_headers, run_http_p2sp_coordinator, HttpP2spAssistConfig, ProbeP2spHints};
 use crate::protocol::{EngineEvent, LogLevel};
 use chrono::Utc;
 use encoding_rs::GBK;
@@ -16,9 +17,9 @@ use reqwest::header::{
     REFERER, USER_AGENT,
 };
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util_cancel::CancelToken;
 
@@ -64,8 +65,290 @@ pub mod tokio_util_cancel {
 const DEFAULT_USER_AGENT: &str =
     concat!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Neojet/", env!("CARGO_PKG_VERSION"));
 const MAX_SEGMENT_RETRIES: u8 = 5;
-const HTTP_CLIENT_POOL_SIZE: usize = 4;
+const HTTP_CLIENT_POOL_SIZE: usize = 8;
 const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(15);
+const AGGRESSIVE_MIN_SPLIT_SIZE: u64 = 64 * 1024;
+const PRIMARY_SLOW_YIELD_BPS: u64 = 256 * 1024;
+
+/// 按文件大小分档 + 单 FTP 宿主保护 + 全局上限，计算自适应并发 `(初始线程数, 扩容上限线程数)`
+pub fn compute_adaptive_thread_bounds(
+    total_size: u64,
+    accept_ranges: bool,
+    all_ftp_sources: bool,
+    healthy_source_count: usize,
+    global_max_threads: u8,
+) -> (u8, u8) {
+    if !accept_ranges || total_size < MIN_SPLIT_SIZE * 2 {
+        return (1, 1);
+    }
+
+    const MB: u64 = 1024 * 1024;
+    const GB: u64 = 1024 * MB;
+    let (start, size_cap) = if total_size < 2 * MB {
+        (1, 1)
+    } else if total_size < 16 * MB {
+        (2, 4)
+    } else if total_size < 128 * MB {
+        (4, 12)
+    } else if total_size < GB {
+        (6, 24)
+    } else {
+        (8, 32)
+    };
+
+    let max_by_split = (total_size / MIN_SPLIT_SIZE).clamp(1, 32) as u8;
+    let ftp_cap = if all_ftp_sources {
+        (8usize.saturating_mul(healthy_source_count.max(1))).min(32) as u8
+    } else {
+        32
+    };
+    let global_cap = global_max_threads.clamp(1, 32);
+    let cap = size_cap
+        .min(max_by_split)
+        .min(ftp_cap)
+        .min(global_cap)
+        .max(1);
+    let initial = start.min(cap).max(1);
+    (initial, cap)
+}
+
+/// 识别服务端并发限流、过载或连接超时等拥塞信号，返回对应状态码供 AIMD 收缩调度
+pub fn classify_congestion_error(err: &CoreError) -> Option<u16> {
+    match err {
+        CoreError::HttpStatus(code @ (429 | 503 | 509)) => Some(*code),
+        CoreError::Ftp(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            if msg.contains("421") || lower.contains("too many") || lower.contains("refused") {
+                Some(421)
+            } else {
+                None
+            }
+        }
+        CoreError::Io(io_err)
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::ConnectionAborted
+            ) =>
+        {
+            Some(504)
+        }
+        CoreError::Http(req_err) if req_err.is_timeout() || req_err.is_connect() => Some(504),
+        _ => None,
+    }
+}
+
+/// 任务级运行时并发伸缩控制器（由 `DownloadManager` AIMD 循环与 `execute_segmented_download` 共享）
+pub struct AdaptiveThreadControl {
+    enabled: AtomicBool,
+    total_size: u64,
+    accept_ranges: AtomicBool,
+    desired_workers: AtomicU8,
+    spawned_live: AtomicU8,
+    max_cap_workers: AtomicU8,
+    healthy_mirrors: AtomicU8,
+    all_ftp_sources: AtomicBool,
+    congestion_events: AtomicU32,
+    last_congestion_code: AtomicU16,
+    scale_notify: tokio::sync::Notify,
+}
+
+impl AdaptiveThreadControl {
+    pub fn new_fixed(workers: u8) -> Arc<Self> {
+        let w = workers.clamp(1, 32);
+        Arc::new(Self {
+            enabled: AtomicBool::new(false),
+            total_size: 0,
+            accept_ranges: AtomicBool::new(w > 1),
+            desired_workers: AtomicU8::new(w),
+            spawned_live: AtomicU8::new(0),
+            max_cap_workers: AtomicU8::new(w),
+            healthy_mirrors: AtomicU8::new(1),
+            all_ftp_sources: AtomicBool::new(false),
+            congestion_events: AtomicU32::new(0),
+            last_congestion_code: AtomicU16::new(0),
+            scale_notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    pub fn new_adaptive(
+        total_size: u64,
+        accept_ranges: bool,
+        initial: u8,
+        max_cap: u8,
+        healthy_mirrors: u8,
+        all_ftp: bool,
+    ) -> Arc<Self> {
+        let cap = max_cap.clamp(1, 32);
+        let init = initial.clamp(1, cap);
+        Arc::new(Self {
+            enabled: AtomicBool::new(true),
+            total_size,
+            accept_ranges: AtomicBool::new(accept_ranges),
+            desired_workers: AtomicU8::new(init),
+            spawned_live: AtomicU8::new(0),
+            max_cap_workers: AtomicU8::new(cap),
+            healthy_mirrors: AtomicU8::new(healthy_mirrors.max(1)),
+            all_ftp_sources: AtomicBool::new(all_ftp),
+            congestion_events: AtomicU32::new(0),
+            last_congestion_code: AtomicU16::new(0),
+            scale_notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn desired_workers(&self) -> u8 {
+        self.desired_workers.load(Ordering::Relaxed)
+    }
+
+    pub fn live_workers(&self) -> u8 {
+        self.spawned_live.load(Ordering::Relaxed)
+    }
+
+    pub fn max_cap(&self) -> u8 {
+        self.max_cap_workers.load(Ordering::Relaxed)
+    }
+
+    pub fn healthy_mirrors(&self) -> u8 {
+        self.healthy_mirrors.load(Ordering::Relaxed)
+    }
+
+    pub fn congestion_events(&self) -> u32 {
+        self.congestion_events.load(Ordering::Relaxed)
+    }
+
+    pub fn last_congestion_code(&self) -> u16 {
+        self.last_congestion_code.load(Ordering::Relaxed)
+    }
+
+    pub fn set_desired_workers(&self, desired: u8) {
+        let cap = self.max_cap_workers.load(Ordering::Relaxed).max(1);
+        let clamped = desired.clamp(1, cap);
+        self.desired_workers.store(clamped, Ordering::Release);
+        self.scale_notify.notify_waiters();
+    }
+
+    pub fn refresh_cap_with_global_max(&self, global_max: u8) -> u8 {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return self.max_cap_workers.load(Ordering::Relaxed);
+        }
+        let mirrors = usize::from(self.healthy_mirrors.load(Ordering::Relaxed).max(1));
+        let all_ftp = self.all_ftp_sources.load(Ordering::Relaxed);
+        let accept_ranges = self.accept_ranges.load(Ordering::Relaxed);
+        let (_, new_cap) = compute_adaptive_thread_bounds(
+            self.total_size,
+            accept_ranges,
+            all_ftp,
+            mirrors,
+            global_max,
+        );
+        self.max_cap_workers.store(new_cap, Ordering::Release);
+        let _ = self
+            .desired_workers
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur > new_cap).then_some(new_cap)
+            });
+        new_cap
+    }
+
+    pub fn refresh_caps_from_mirrors(&self, pool: &MirrorSourcePool, global_max: u8) -> u8 {
+        let mirrors = pool.healthy_count().clamp(1, u8::MAX as usize) as u8;
+        let all_ftp = pool.is_all_ftp_healthy();
+        self.healthy_mirrors.store(mirrors, Ordering::Release);
+        self.all_ftp_sources.store(all_ftp, Ordering::Release);
+        self.refresh_cap_with_global_max(global_max)
+    }
+
+    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.scale_notify.notified()
+    }
+
+    fn acquire_live_guard(self: &Arc<Self>) -> LiveWorkerGuard {
+        self.spawned_live.fetch_add(1, Ordering::AcqRel);
+        LiveWorkerGuard {
+            ctrl: Arc::clone(self),
+            released: false,
+        }
+    }
+}
+
+/// RAII 活跃 Worker 计数守卫：确保无竞态收缩多余线程并杜绝重复递减
+struct LiveWorkerGuard {
+    ctrl: Arc<AdaptiveThreadControl>,
+    released: bool,
+}
+
+impl LiveWorkerGuard {
+    fn try_retire_if_excess(&mut self) -> bool {
+        if self.released || !self.ctrl.is_enabled() {
+            return false;
+        }
+        let desired = self.ctrl.desired_workers.load(Ordering::Acquire).max(1);
+        let shrunk = self
+            .ctrl
+            .spawned_live
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur > desired && cur > 1).then_some(cur - 1)
+            })
+            .is_ok();
+        if shrunk {
+            self.released = true;
+        }
+        shrunk
+    }
+
+    fn record_congestion_and_try_shed(&mut self, code: u16) -> bool {
+        self.ctrl
+            .last_congestion_code
+            .store(code, Ordering::Release);
+        self.ctrl.congestion_events.fetch_add(1, Ordering::AcqRel);
+
+        if self.released || !self.ctrl.is_enabled() {
+            return false;
+        }
+        if !matches!(code, 429 | 503 | 509 | 421) {
+            return false;
+        }
+
+        let updated = self
+            .ctrl
+            .spawned_live
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur > 1).then_some(cur - 1)
+            });
+        if let Ok(prev) = updated {
+            let remaining = prev - 1;
+            let _ = self
+                .ctrl
+                .desired_workers
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |d| {
+                    (d > remaining).then_some(remaining)
+                });
+            self.released = true;
+            return true;
+        }
+        false
+    }
+}
+
+impl Drop for LiveWorkerGuard {
+    fn drop(&mut self) {
+        if !self.released {
+            let _ = self
+                .ctrl
+                .spawned_live
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    (cur > 0).then_some(cur - 1)
+                });
+            self.released = true;
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ProbeMetadata {
@@ -75,17 +358,21 @@ pub struct ProbeMetadata {
     pub accept_ranges: bool,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
+    pub p2sp_hints: ProbeP2spHints,
 }
 
 /// 线程安全的运行时分片表，维护严格不重叠的分片区间不变式
 pub struct SharedSegmentTable {
     inner: Mutex<SegmentTableInner>,
+    aggressive_split: AtomicBool,
+    all_done_token: CancelToken,
 }
 
 struct SegmentTableInner {
     segments: Vec<Segment>,
     flushed_bytes: Vec<u64>,
     retries: Vec<u8>,
+    external_verified: Vec<(u64, u64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -114,8 +401,171 @@ impl SharedSegmentTable {
                 segments: initial_segments,
                 flushed_bytes,
                 retries: vec![0; len],
+                external_verified: Vec::new(),
             }),
+            aggressive_split: AtomicBool::new(false),
+            all_done_token: CancelToken::new(),
         }
+    }
+
+    pub fn set_aggressive_split(&self, enabled: bool) {
+        self.aggressive_split.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn is_aggressive_split(&self) -> bool {
+        self.aggressive_split.load(Ordering::Relaxed)
+    }
+
+    pub fn all_done_token(&self) -> CancelToken {
+        self.all_done_token.clone()
+    }
+
+    fn check_and_signal_done(guard: &SegmentTableInner, done_tok: &CancelToken) {
+        if !guard.segments.is_empty()
+            && guard
+                .segments
+                .iter()
+                .all(|s| s.status == SegmentStatus::Completed)
+        {
+            done_tok.cancel();
+        }
+    }
+
+    /// 提取最多 2 段已确认物理落盘的样本区间 `(offset, len)` 供 P2SP 4 KB 重叠校验使用
+    pub fn flushed_sample_ranges(&self, max_len: usize) -> Vec<(u64, usize)> {
+        let guard = self.inner.lock().expect("segment table mutex poisoned");
+        let mut ranges: Vec<(u64, usize)> = Vec::new();
+        for (i, seg) in guard.segments.iter().enumerate() {
+            let flushed = guard
+                .flushed_bytes
+                .get(i)
+                .copied()
+                .unwrap_or(seg.start_byte)
+                .clamp(seg.start_byte, seg.end_byte.saturating_add(1));
+            let avail = flushed.saturating_sub(seg.start_byte);
+            if avail >= 64 {
+                let take = avail.min(max_len as u64) as usize;
+                ranges.push((seg.start_byte, take));
+            }
+        }
+        ranges.sort_unstable_by_key(|&(off, _)| off);
+        if ranges.len() <= 2 {
+            ranges
+        } else {
+            vec![ranges[0], ranges[ranges.len() - 1]]
+        }
+    }
+
+    /// 判断闭区间 `[start, end_inclusive]` 是否已 100% 物理落盘（按偏移排序合并所有已落盘片段与外部强校验片段）
+    pub fn is_range_flushed(&self, start: u64, end_inclusive: u64) -> bool {
+        if start > end_inclusive {
+            return true;
+        }
+        let guard = self.inner.lock().expect("segment table mutex poisoned");
+        let mut intervals: Vec<(u64, u64)> = guard
+            .segments
+            .iter()
+            .enumerate()
+            .filter_map(|(i, seg)| {
+                let flushed = guard
+                    .flushed_bytes
+                    .get(i)
+                    .copied()
+                    .unwrap_or(seg.start_byte)
+                    .clamp(seg.start_byte, seg.end_byte.saturating_add(1));
+                (flushed > seg.start_byte).then(|| (seg.start_byte, flushed - 1))
+            })
+            .collect();
+        intervals.extend_from_slice(&guard.external_verified);
+        if intervals.is_empty() {
+            return false;
+        }
+        intervals.sort_unstable_by_key(|&(s, _)| s);
+        let mut covered_end: Option<u64> = None;
+        for (s, e) in intervals {
+            match covered_end {
+                None => {
+                    if s <= start {
+                        covered_end = Some(e);
+                    }
+                }
+                Some(cur) => {
+                    if s <= cur.saturating_add(1) {
+                        if e > cur {
+                            covered_end = Some(e);
+                        }
+                    } else if cur >= end_inclusive {
+                        return true;
+                    } else if s <= start {
+                        covered_end = Some(e);
+                    } else {
+                        return false;
+                    }
+                }
+            }
+            if covered_end.is_some_and(|c| c >= end_inclusive) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 将经 BT Piece SHA-1 等强校验落盘的外部区间推进到分片表与已落盘水位（支持乱序到达自动合并），返回新推进字节数
+    pub fn mark_verified_external_range(&self, start: u64, end_inclusive: u64) -> u64 {
+        if start > end_inclusive {
+            return 0;
+        }
+        let mut guard = self.inner.lock().expect("segment table mutex poisoned");
+        guard.external_verified.push((start, end_inclusive));
+        guard.external_verified.sort_unstable_by_key(|&(s, _)| s);
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(guard.external_verified.len());
+        for (s, e) in guard.external_verified.drain(..) {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1.saturating_add(1) {
+                    if e > last.1 {
+                        last.1 = e;
+                    }
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+        guard.external_verified = merged;
+
+        let mut advanced = 0u64;
+        for i in 0..guard.segments.len() {
+            loop {
+                let cur = guard.segments[i].current_byte;
+                let seg_end = guard.segments[i].end_byte;
+                if cur > seg_end {
+                    guard.segments[i].status = SegmentStatus::Completed;
+                    break;
+                }
+                let next_end = guard
+                    .external_verified
+                    .iter()
+                    .find(|&&(s, e)| s <= cur && e >= cur)
+                    .map(|&(_, e)| e);
+                let Some(cov_e) = next_end else {
+                    break;
+                };
+                let new_pos = cov_e.saturating_add(1).min(seg_end.saturating_add(1));
+                if new_pos <= cur {
+                    break;
+                }
+                advanced = advanced.saturating_add(new_pos.saturating_sub(cur));
+                guard.segments[i].current_byte = new_pos;
+                if new_pos > guard.flushed_bytes[i] {
+                    guard.flushed_bytes[i] = new_pos;
+                }
+                if new_pos > seg_end {
+                    guard.segments[i].status = SegmentStatus::Completed;
+                    break;
+                }
+            }
+        }
+        Self::check_and_signal_done(&guard, &self.all_done_token);
+        advanced
     }
 
     pub fn snapshot(&self) -> (u64, Vec<Segment>) {
@@ -191,6 +641,30 @@ impl SharedSegmentTable {
                 .all(|s| s.status == SegmentStatus::Completed)
     }
 
+    /// 判断当前分片表是否仍存在待领取分片，或可对半切分的新目标分片（用于动态扩容前预判）
+    pub fn has_unclaimed_or_splittable_work(&self) -> bool {
+        let guard = self.inner.lock().expect("segment table mutex poisoned");
+        let min_split = if self.aggressive_split.load(Ordering::Relaxed) {
+            AGGRESSIVE_MIN_SPLIT_SIZE
+        } else {
+            MIN_SPLIT_SIZE
+        };
+        for (i, seg) in guard.segments.iter().enumerate() {
+            match seg.status {
+                SegmentStatus::Pending if seg.current_byte <= seg.end_byte => return true,
+                SegmentStatus::Error
+                    if guard.retries[i] < MAX_SEGMENT_RETRIES
+                        && seg.current_byte <= seg.end_byte =>
+                {
+                    return true;
+                }
+                SegmentStatus::Active if seg.remaining() >= 2 * min_split => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// 领取待处理分片，或对当前剩余量最大的活跃分片执行动态对半窃取 (Work-Stealing)
     pub fn acquire_work(&self) -> Option<AssignedSegmentWork> {
         self.acquire_work_for_parts(None, 0)
@@ -242,6 +716,11 @@ impl SharedSegmentTable {
         }
 
         // 2. 无待领分片时，扫描所有 Active 分片寻找剩余量最大的目标进行对半切分
+        let min_split = if self.aggressive_split.load(Ordering::Relaxed) {
+            AGGRESSIVE_MIN_SPLIT_SIZE
+        } else {
+            MIN_SPLIT_SIZE
+        };
         let mut best_idx: Option<usize> = None;
         let mut best_remaining: u64 = 0;
 
@@ -249,7 +728,7 @@ impl SharedSegmentTable {
             if seg.status == SegmentStatus::Active {
                 let rem = seg.remaining();
                 let mid = seg.current_byte + rem / 2;
-                if rem >= 2 * MIN_SPLIT_SIZE && rem > best_remaining && can_serve(mid) {
+                if rem >= 2 * min_split && rem > best_remaining && can_serve(mid) {
                     best_remaining = rem;
                     best_idx = Some(i);
                 }
@@ -297,21 +776,56 @@ impl SharedSegmentTable {
     /// 认领当前收到的网络数据块写入区间，返回 (允许写入的字节数, 该分片是否已触达上界完成)
     pub fn claim_chunk(&self, seg_index: u16, expected_offset: u64, chunk_len: usize) -> (usize, bool) {
         let mut guard = self.inner.lock().expect("segment table mutex poisoned");
-        let seg = &mut guard.segments[seg_index as usize];
-        if expected_offset > seg.end_byte {
-            seg.status = SegmentStatus::Completed;
-            return (0, true);
-        }
+        let completed = {
+            let seg = &mut guard.segments[seg_index as usize];
+            if expected_offset > seg.end_byte || seg.current_byte > seg.end_byte {
+                seg.status = SegmentStatus::Completed;
+                true
+            } else if expected_offset < seg.current_byte {
+                // 外部已校验加速源（如 BT 混合 Piece）已推进本分片游标，直接跳过重叠旧数据
+                return (0, seg.current_byte > seg.end_byte);
+            } else {
+                let max_writable = (seg.end_byte - expected_offset + 1) as usize;
+                let write_len = chunk_len.min(max_writable);
+                seg.current_byte = expected_offset + write_len as u64;
 
-        let max_writable = (seg.end_byte - expected_offset + 1) as usize;
-        let write_len = chunk_len.min(max_writable);
-        seg.current_byte = expected_offset + write_len as u64;
+                // 若紧随其后的区间已被 BT 等外部强校验源写盘，立即跳跃合并跳过重复下载
+                let mut cur = seg.current_byte;
+                let seg_end = seg.end_byte;
+                while cur <= seg_end {
+                    let Some(&(_, cov_e)) = guard
+                        .external_verified
+                        .iter()
+                        .find(|&&(s, e)| s <= cur && e >= cur)
+                    else {
+                        break;
+                    };
+                    let next_pos = cov_e.saturating_add(1).min(seg_end.saturating_add(1));
+                    if next_pos <= cur {
+                        break;
+                    }
+                    cur = next_pos;
+                }
+                if cur > guard.segments[seg_index as usize].current_byte {
+                    guard.segments[seg_index as usize].current_byte = cur;
+                    if cur > guard.flushed_bytes[seg_index as usize] {
+                        guard.flushed_bytes[seg_index as usize] = cur;
+                    }
+                }
 
-        let completed = seg.current_byte > seg.end_byte;
+                let done = guard.segments[seg_index as usize].current_byte > seg_end;
+                if done {
+                    guard.segments[seg_index as usize].status = SegmentStatus::Completed;
+                    Self::check_and_signal_done(&guard, &self.all_done_token);
+                    return (write_len, true);
+                }
+                return (write_len, false);
+            }
+        };
         if completed {
-            seg.status = SegmentStatus::Completed;
+            Self::check_and_signal_done(&guard, &self.all_done_token);
         }
-        (write_len, completed)
+        (0, completed)
     }
 
     /// 当磁盘写入或网络流中途异常时回滚偏移或记录重试计数
@@ -522,6 +1036,7 @@ pub async fn probe_url(
         let suggested_filename = extract_filename(h, &final_url);
         let etag = header_to_string(h, ETAG);
         let last_modified = header_to_string(h, LAST_MODIFIED);
+        let p2sp_hints = extract_p2sp_hints_from_headers(h, &final_url);
         return Ok(ProbeMetadata {
             final_url,
             suggested_filename,
@@ -529,6 +1044,7 @@ pub async fn probe_url(
             accept_ranges: total_size.is_some(),
             etag,
             last_modified,
+            p2sp_hints,
         });
     }
 
@@ -545,6 +1061,7 @@ pub async fn probe_url(
         let suggested_filename = extract_filename(h, &final_url);
         let etag = header_to_string(h, ETAG);
         let last_modified = header_to_string(h, LAST_MODIFIED);
+        let p2sp_hints = extract_p2sp_hints_from_headers(h, &final_url);
         return Ok(ProbeMetadata {
             final_url,
             suggested_filename,
@@ -552,6 +1069,7 @@ pub async fn probe_url(
             accept_ranges,
             etag,
             last_modified,
+            p2sp_hints,
         });
     }
 
@@ -571,6 +1089,7 @@ pub async fn probe_url(
         .map(|s| s.eq_ignore_ascii_case("bytes"))
         .unwrap_or(false)
         && total_size.is_some();
+    let p2sp_hints = extract_p2sp_hints_from_headers(h, &final_url);
 
     Ok(ProbeMetadata {
         suggested_filename: extract_filename(h, &final_url),
@@ -579,6 +1098,7 @@ pub async fn probe_url(
         accept_ranges,
         etag: header_to_string(h, ETAG),
         last_modified: header_to_string(h, LAST_MODIFIED),
+        p2sp_hints,
     })
 }
 
@@ -624,13 +1144,25 @@ struct MirrorEntry {
     url: String,
     host_tag: String,
     protocol: ProtocolKind,
+    is_dynamic: bool,
     failures: AtomicU8,
     quarantined: AtomicBool,
 }
 
-/// MHT (Multi-server Hyper-threading) 多镜像源调度池：支持 HTTP/HTTPS 与 FTP/FTPS 混合并发条带化与故障隔离漂移
+#[derive(Clone)]
+struct PickedMirror {
+    idx: usize,
+    url: String,
+    host_tag: String,
+    protocol: ProtocolKind,
+    is_dynamic: bool,
+}
+
+/// MHT (Multi-server Hyper-threading) 多镜像源调度池：
+/// 支持 HTTP/HTTPS 与 FTP/FTPS 混合并发条带化、故障隔离漂移与 P2SP 运行时动态热注入
 pub struct MirrorSourcePool {
-    entries: Vec<MirrorEntry>,
+    entries: Mutex<Vec<Arc<MirrorEntry>>>,
+    dynamic_added: AtomicUsize,
 }
 
 impl MirrorSourcePool {
@@ -675,37 +1207,139 @@ impl MirrorSourcePool {
                 } else {
                     format!("镜像#{idx} {host}")
                 };
-                MirrorEntry {
+                Arc::new(MirrorEntry {
                     url: u,
                     host_tag,
                     protocol,
+                    is_dynamic: false,
                     failures: AtomicU8::new(0),
                     quarantined: AtomicBool::new(false),
-                }
+                })
             })
             .collect();
 
-        Self { entries }
+        Self {
+            entries: Mutex::new(entries),
+            dynamic_added: AtomicUsize::new(0),
+        }
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.lock().map(|g| g.len()).unwrap_or(0)
     }
 
     pub fn is_multi_mirror(&self) -> bool {
-        self.entries.len() > 1
+        self.len() > 1
     }
 
-    fn pick_healthy(&self, worker_id: u8, attempt: usize) -> Option<(usize, &MirrorEntry)> {
-        if self.entries.is_empty() {
+    pub fn healthy_count(&self) -> usize {
+        let Ok(g) = self.entries.lock() else {
+            return 1;
+        };
+        if g.is_empty() {
+            return 0;
+        }
+        g.iter()
+            .filter(|e| !e.quarantined.load(Ordering::Relaxed))
+            .count()
+            .max(1)
+    }
+
+    pub fn is_all_ftp_healthy(&self) -> bool {
+        let Ok(g) = self.entries.lock() else {
+            return false;
+        };
+        let mut saw_healthy = false;
+        for e in g.iter() {
+            if !e.quarantined.load(Ordering::Relaxed) {
+                saw_healthy = true;
+                if e.protocol != ProtocolKind::Ftp {
+                    return false;
+                }
+            }
+        }
+        saw_healthy
+    }
+
+    pub fn contains_url(&self, url: &str) -> bool {
+        self.entries
+            .lock()
+            .is_ok_and(|g| g.iter().any(|e| e.url == url))
+    }
+
+    pub fn has_healthy_dynamic_mirrors(&self) -> bool {
+        if self.dynamic_added.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        self.entries.lock().is_ok_and(|g| {
+            g.iter()
+                .any(|e| e.is_dynamic && !e.quarantined.load(Ordering::Relaxed))
+        })
+    }
+
+    /// 运行时热注入已通过 3 道防污染校验的新镜像源
+    pub fn add_verified_mirror(&self, url: String, host_tag: String) -> bool {
+        let protocol = ProtocolKind::detect(&url);
+        if !matches!(protocol, ProtocolKind::Http | ProtocolKind::Ftp) {
+            return false;
+        }
+        let Ok(mut g) = self.entries.lock() else {
+            return false;
+        };
+        if g.iter().any(|e| e.url == url) {
+            return false;
+        }
+        g.push(Arc::new(MirrorEntry {
+            url,
+            host_tag,
+            protocol,
+            is_dynamic: true,
+            failures: AtomicU8::new(0),
+            quarantined: AtomicBool::new(false),
+        }));
+        self.dynamic_added.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    fn pick_healthy(&self, worker_id: u8, attempt: usize) -> Option<PickedMirror> {
+        let g = self.entries.lock().ok()?;
+        if g.is_empty() {
             return None;
         }
-        let n = self.entries.len();
+        // 当存在已通过校验的动态 P2SP 高速源时，新领任务优先调度动态源
+        if self.dynamic_added.load(Ordering::Relaxed) > 0 {
+            let dyn_indices: Vec<usize> = g
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.is_dynamic && !e.quarantined.load(Ordering::Relaxed))
+                .map(|(i, _)| i)
+                .collect();
+            if !dyn_indices.is_empty() {
+                let pick_i = dyn_indices[(usize::from(worker_id) + attempt) % dyn_indices.len()];
+                let e = &g[pick_i];
+                return Some(PickedMirror {
+                    idx: pick_i,
+                    url: e.url.clone(),
+                    host_tag: e.host_tag.clone(),
+                    protocol: e.protocol,
+                    is_dynamic: e.is_dynamic,
+                });
+            }
+        }
+
+        let n = g.len();
         let start = (usize::from(worker_id.saturating_sub(1)) + attempt) % n;
         for step in 0..n {
             let idx = (start + step) % n;
-            if !self.entries[idx].quarantined.load(Ordering::Relaxed) {
-                return Some((idx, &self.entries[idx]));
+            let e = &g[idx];
+            if !e.quarantined.load(Ordering::Relaxed) {
+                return Some(PickedMirror {
+                    idx,
+                    url: e.url.clone(),
+                    host_tag: e.host_tag.clone(),
+                    protocol: e.protocol,
+                    is_dynamic: e.is_dynamic,
+                });
             }
         }
         None
@@ -713,11 +1347,13 @@ impl MirrorSourcePool {
 
     /// 记录某个源下载失败；若池内仍存在其他健康源，则在连续失败或致命状态码时自动隔离坏源返回 `true`
     fn report_failure(&self, idx: usize, err: &CoreError) -> bool {
-        if self.entries.len() <= 1 {
+        let Ok(g) = self.entries.lock() else {
+            return false;
+        };
+        if g.len() <= 1 || idx >= g.len() {
             return false;
         }
-        let has_other_healthy = self
-            .entries
+        let has_other_healthy = g
             .iter()
             .enumerate()
             .any(|(i, e)| i != idx && !e.quarantined.load(Ordering::Relaxed));
@@ -725,25 +1361,27 @@ impl MirrorSourcePool {
             return false;
         }
 
-        let count = self.entries[idx]
+        let count = g[idx]
             .failures
             .fetch_add(1, Ordering::Relaxed)
             .saturating_add(1);
 
         let immediate_quarantine = matches!(
             err,
-            CoreError::HttpStatus(400..=599) | CoreError::InvalidUrl(_, _) | CoreError::UnsupportedTarget(_)
+            CoreError::HttpStatus(400..=599)
+                | CoreError::InvalidUrl(_, _)
+                | CoreError::UnsupportedTarget(_)
         );
 
         if immediate_quarantine || count >= 1 {
-            self.entries[idx].quarantined.store(true, Ordering::Relaxed);
+            g[idx].quarantined.store(true, Ordering::Relaxed);
             return true;
         }
         false
     }
 }
 
-/// 执行多线程分片下载（带动态对半窃取 + 写后置双缓冲聚合 + MHT HTTP/FTP 多镜像并发与故障自动漂移）
+/// 执行多线程分片下载（带动态对半窃取 + 写后置双缓冲聚合 + MHT 多镜像 + 全协议 P2SP 自动寻源加速 + 自适应线程伸缩）
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_segmented_download(
     client_pool: HttpClientPool,
@@ -752,17 +1390,43 @@ pub async fn execute_segmented_download(
     disk: RandomAccessFile,
     limiter: HierarchicalLimiter,
     disk_cache_mb: u32,
+    p2sp_ctx: Option<HttpP2spAssistConfig>,
+    adaptive_ctrl: Arc<AdaptiveThreadControl>,
+    global_max_threads: Arc<AtomicU8>,
     event_tx: UnboundedSender<EngineEvent>,
     cancel_token: CancelToken,
 ) -> CoreResult<()> {
     let mirror_pool = Arc::new(MirrorSourcePool::from_task(&task));
+    if adaptive_ctrl.is_enabled() {
+        adaptive_ctrl.refresh_caps_from_mirrors(&mirror_pool, global_max_threads.load(Ordering::Relaxed));
+    }
 
-    let worker_count = if task.accept_ranges {
-        task.max_threads.clamp(1, 32)
-    } else {
+    let initial_workers = if !task.accept_ranges {
         1
+    } else if adaptive_ctrl.is_enabled() {
+        adaptive_ctrl.desired_workers().clamp(1, 32)
+    } else {
+        task.max_threads.clamp(1, 32)
     };
-    let flush_chunk_bytes = compute_worker_flush_chunk_bytes(disk_cache_mb, worker_count);
+    let budget_workers = if adaptive_ctrl.is_enabled() {
+        adaptive_ctrl.max_cap().max(initial_workers)
+    } else {
+        initial_workers
+    };
+    let flush_chunk_bytes = compute_worker_flush_chunk_bytes(disk_cache_mb, budget_workers);
+
+    if adaptive_ctrl.is_enabled() && task.accept_ranges {
+        emit_worker_log(
+            &event_tx,
+            task.id,
+            0,
+            LogLevel::Info,
+            format!(
+                "已启用动态线程调度：初始 {initial_workers} 线程，按文件大小与带宽可扩容上限 {} 线程",
+                adaptive_ctrl.max_cap()
+            ),
+        );
+    }
 
     if mirror_pool.is_multi_mirror() {
         emit_worker_log(
@@ -777,8 +1441,38 @@ pub async fn execute_segmented_download(
         );
     }
 
-    let mut handles = Vec::with_capacity(worker_count as usize);
-    for worker_id in 1..=worker_count {
+    let (dyn_tx, mut dyn_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let p2sp_handle = p2sp_ctx.map(|cfg| {
+        let cp = client_pool.clone();
+        let mp = Arc::clone(&mirror_pool);
+        let hdrs = task.headers.clone();
+        let st = Arc::clone(&seg_table);
+        let dsk = disk.clone();
+        let lim = limiter.clone();
+        let tx = event_tx.clone();
+        let ct = cancel_token.clone();
+        tokio::spawn(async move {
+            run_http_p2sp_coordinator(
+                cfg,
+                cp,
+                mp,
+                hdrs,
+                st,
+                dsk,
+                lim,
+                flush_chunk_bytes,
+                tx,
+                ct,
+                move || {
+                    let _ = dyn_tx.send(());
+                },
+            )
+            .await;
+        })
+    });
+
+    let mut worker_set = tokio::task::JoinSet::new();
+    for worker_id in 1..=initial_workers {
         let client_c = client_pool.pick(worker_id).clone();
         let pool_c = Arc::clone(&mirror_pool);
         let headers_c = task.headers.clone();
@@ -788,9 +1482,10 @@ pub async fn execute_segmented_download(
         let limiter_c = limiter.clone();
         let tx_c = event_tx.clone();
         let cancel_c = cancel_token.clone();
+        let live_guard = adaptive_ctrl.acquire_live_guard();
         let task_id = task.id;
 
-        handles.push(tokio::spawn(async move {
+        worker_set.spawn(async move {
             run_segment_worker(
                 worker_id,
                 task_id,
@@ -802,31 +1497,140 @@ pub async fn execute_segmented_download(
                 disk_c,
                 limiter_c,
                 flush_chunk_bytes,
+                live_guard,
                 tx_c,
                 cancel_c,
             )
             .await
-        }));
+        });
     }
 
+    let mut next_dyn_worker_id: u8 = initial_workers.saturating_add(1);
     let mut first_err: Option<CoreError> = None;
-    for h in handles {
-        match h.await {
-            Ok(Ok(())) => {}
-            Ok(Err(CoreError::Cancelled)) => {
-                if first_err.is_none() {
-                    first_err = Some(CoreError::Cancelled);
+
+    while !worker_set.is_empty() {
+        let spawn_adaptive_if_needed = |worker_set: &mut tokio::task::JoinSet<_>,
+                                        next_id: &mut u8| {
+            if !adaptive_ctrl.is_enabled()
+                || !task.accept_ranges
+                || seg_table.is_all_completed()
+                || cancel_token.is_cancelled()
+            {
+                return;
+            }
+            while adaptive_ctrl.live_workers() < adaptive_ctrl.desired_workers()
+                && seg_table.has_unclaimed_or_splittable_work()
+            {
+                let wid = *next_id;
+                *next_id = if *next_id >= 95 { 1 } else { *next_id + 1 };
+                let client_c = client_pool.pick(wid).clone();
+                let pool_c = Arc::clone(&mirror_pool);
+                let headers_c = task.headers.clone();
+                let table_c = Arc::clone(&seg_table);
+                let disk_c = disk.clone();
+                let limiter_c = limiter.clone();
+                let tx_c = event_tx.clone();
+                let cancel_c = cancel_token.clone();
+                let live_guard = adaptive_ctrl.acquire_live_guard();
+                let task_id = task.id;
+                worker_set.spawn(async move {
+                    run_segment_worker(
+                        wid,
+                        task_id,
+                        client_c,
+                        pool_c,
+                        headers_c,
+                        true,
+                        table_c,
+                        disk_c,
+                        limiter_c,
+                        flush_chunk_bytes,
+                        live_guard,
+                        tx_c,
+                        cancel_c,
+                    )
+                    .await
+                });
+            }
+        };
+
+        tokio::select! {
+            _ = adaptive_ctrl.notified() => {
+                spawn_adaptive_if_needed(&mut worker_set, &mut next_dyn_worker_id);
+            }
+            maybe_boost = dyn_rx.recv() => {
+                if maybe_boost.is_some() && !seg_table.is_all_completed() && !cancel_token.is_cancelled() {
+                    if adaptive_ctrl.is_enabled() {
+                        let new_cap = adaptive_ctrl.refresh_caps_from_mirrors(
+                            &mirror_pool,
+                            global_max_threads.load(Ordering::Relaxed),
+                        );
+                        let target = adaptive_ctrl.desired_workers().saturating_add(2).min(new_cap);
+                        adaptive_ctrl.set_desired_workers(target);
+                        spawn_adaptive_if_needed(&mut worker_set, &mut next_dyn_worker_id);
+                    } else {
+                        let spawn_n = 2usize;
+                        for _ in 0..spawn_n {
+                            let wid = next_dyn_worker_id.max(40);
+                            next_dyn_worker_id = next_dyn_worker_id.saturating_add(1).min(89);
+                            let client_c = client_pool.pick(wid).clone();
+                            let pool_c = Arc::clone(&mirror_pool);
+                            let headers_c = task.headers.clone();
+                            let table_c = Arc::clone(&seg_table);
+                            let disk_c = disk.clone();
+                            let limiter_c = limiter.clone();
+                            let tx_c = event_tx.clone();
+                            let cancel_c = cancel_token.clone();
+                            let live_guard = adaptive_ctrl.acquire_live_guard();
+                            let task_id = task.id;
+                            worker_set.spawn(async move {
+                                run_segment_worker(
+                                    wid,
+                                    task_id,
+                                    client_c,
+                                    pool_c,
+                                    headers_c,
+                                    true,
+                                    table_c,
+                                    disk_c,
+                                    limiter_c,
+                                    flush_chunk_bytes,
+                                    live_guard,
+                                    tx_c,
+                                    cancel_c,
+                                )
+                                .await
+                            });
+                        }
+                    }
                 }
             }
-            Ok(Err(e)) => {
-                cancel_token.cancel();
-                first_err = Some(e);
-            }
-            Err(join_err) => {
-                cancel_token.cancel();
-                first_err = Some(CoreError::Internal(format!("下载协程崩溃: {join_err}")));
+            joined = worker_set.join_next() => {
+                match joined {
+                    Some(Ok(Ok(()))) => {
+                        spawn_adaptive_if_needed(&mut worker_set, &mut next_dyn_worker_id);
+                    }
+                    Some(Ok(Err(CoreError::Cancelled))) => {
+                        if first_err.is_none() {
+                            first_err = Some(CoreError::Cancelled);
+                        }
+                    }
+                    Some(Ok(Err(e))) => {
+                        cancel_token.cancel();
+                        first_err = Some(e);
+                    }
+                    Some(Err(join_err)) => {
+                        cancel_token.cancel();
+                        first_err = Some(CoreError::Internal(format!("下载协程崩溃: {join_err}")));
+                    }
+                    None => break,
+                }
             }
         }
+    }
+
+    if let Some(h) = p2sp_handle {
+        h.abort();
     }
 
     if cancel_token.is_cancelled() {
@@ -860,6 +1664,7 @@ async fn run_segment_worker(
     disk: RandomAccessFile,
     limiter: HierarchicalLimiter,
     flush_chunk_bytes: usize,
+    mut live_guard: LiveWorkerGuard,
     event_tx: UnboundedSender<EngineEvent>,
     cancel_token: CancelToken,
 ) -> CoreResult<()> {
@@ -870,6 +1675,17 @@ async fn run_segment_worker(
             return Err(CoreError::Cancelled);
         }
 
+        if live_guard.try_retire_if_excess() {
+            emit_worker_log(
+                &event_tx,
+                task_id,
+                worker_id,
+                LogLevel::Info,
+                format!("动态线程调度：并发超出目标 {}，本线程已完成当前分片并平滑退出", live_guard.ctrl.desired_workers()),
+            );
+            return Ok(());
+        }
+
         let Some(mut work) = seg_table.acquire_work() else {
             // 当前已无待领分片且无满足 >= 2 * MIN_SPLIT_SIZE 的可窃取分片，该 Worker 功成身退
             return Ok(());
@@ -877,9 +1693,10 @@ async fn run_segment_worker(
 
         // 在同一分片内支持坏镜像无缝漂移（不浪费分片重试配额）
         loop {
-            let Some((src_idx, src)) = mirror_pool.pick_healthy(worker_id, dispatch_round) else {
+            let Some(src) = mirror_pool.pick_healthy(worker_id, dispatch_round) else {
                 return Err(CoreError::Internal("所有主源与镜像源均不可用".into()));
             };
+            let src_idx = src.idx;
             dispatch_round = dispatch_round.wrapping_add(1);
 
             let src_prefix = if mirror_pool.is_multi_mirror() {
@@ -927,7 +1744,7 @@ async fn run_segment_worker(
                     .await
                 }
                 _ => {
-                    download_single_assignment(
+                    download_single_assignment_with_yield(
                         &client,
                         &src.url,
                         &headers,
@@ -938,6 +1755,11 @@ async fn run_segment_worker(
                         &limiter,
                         flush_chunk_bytes,
                         &cancel_token,
+                        if !src.is_dynamic {
+                            Some(Arc::clone(&mirror_pool))
+                        } else {
+                            None
+                        },
                     )
                     .await
                 }
@@ -952,6 +1774,16 @@ async fn run_segment_worker(
                         LogLevel::Info,
                         format!("{src_prefix}分片 #{} 下载完成", work.seg_index),
                     );
+                    break;
+                }
+                Err(CoreError::Internal(ref msg)) if msg == "__p2sp_yield__" => {
+                    if let Some((cur_start, cur_end)) =
+                        seg_table.current_segment_bounds(work.seg_index)
+                    {
+                        work.start_offset = cur_start;
+                        work.initial_end = cur_end;
+                        continue;
+                    }
                     break;
                 }
                 Err(CoreError::Cancelled) => {
@@ -980,6 +1812,23 @@ async fn run_segment_worker(
                         } else {
                             // 该分片实际上已被写满完成
                             break;
+                        }
+                    }
+
+                    if let Some(code) = classify_congestion_error(&err) {
+                        if live_guard.record_congestion_and_try_shed(code) {
+                            seg_table.release_to_pending(work.seg_index);
+                            emit_worker_log(
+                                &event_tx,
+                                task_id,
+                                worker_id,
+                                LogLevel::Warn,
+                                format!(
+                                    "{src_prefix}检测到服务端连接限流/繁忙 (状态码 {code})，自动收缩多余并发连接并无损退回分片 #{}",
+                                    work.seg_index
+                                ),
+                            );
+                            return Ok(());
                         }
                     }
 
@@ -1025,6 +1874,36 @@ pub(crate) async fn download_single_assignment(
     flush_chunk_bytes: usize,
     cancel_token: &CancelToken,
 ) -> CoreResult<()> {
+    download_single_assignment_with_yield(
+        client,
+        url,
+        headers,
+        accept_ranges,
+        work,
+        seg_table,
+        disk,
+        limiter,
+        flush_chunk_bytes,
+        cancel_token,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_single_assignment_with_yield(
+    client: &reqwest::Client,
+    url: &str,
+    headers: &RequestHeaders,
+    accept_ranges: bool,
+    work: &AssignedSegmentWork,
+    seg_table: &Arc<SharedSegmentTable>,
+    disk: &RandomAccessFile,
+    limiter: &HierarchicalLimiter,
+    flush_chunk_bytes: usize,
+    cancel_token: &CancelToken,
+    yield_pool: Option<Arc<MirrorSourcePool>>,
+) -> CoreResult<()> {
     let mut req_headers = build_header_map(headers, accept_ranges);
     if accept_ranges {
         let range_val = format!("bytes={}-{}", work.start_offset, work.initial_end);
@@ -1035,8 +1914,10 @@ pub(crate) async fn download_single_assignment(
         );
     }
 
+    let done_tok = seg_table.all_done_token();
     let resp = tokio::select! {
         _ = cancel_token.cancelled() => return Err(CoreError::Cancelled),
+        _ = done_tok.cancelled() => return Ok(()),
         r = client.get(url).headers(req_headers).send() => r?,
     };
 
@@ -1058,12 +1939,26 @@ pub(crate) async fn download_single_assignment(
     let mut stream = resp.bytes_stream();
     let mut offset = work.start_offset;
     let mut stream_err: Option<CoreError> = None;
+    let mut window_started = Instant::now();
+    let mut window_bytes: u64 = 0;
 
     loop {
+        let need_sample_flush = seg_table.is_aggressive_split()
+            && seg_table.flushed_sample_ranges(64).is_empty();
+        if need_sample_flush {
+            let _ = write_buf.flush_now().await;
+        }
+
         let maybe_chunk = tokio::select! {
             _ = cancel_token.cancelled() => {
                 stream_err = Some(CoreError::Cancelled);
                 break;
+            }
+            _ = done_tok.cancelled() => {
+                break;
+            }
+            _ = tokio::time::sleep(Duration::from_millis(80)), if need_sample_flush => {
+                continue;
             }
             item = tokio::time::timeout(STREAM_STALL_TIMEOUT, stream.next()) => {
                 match item {
@@ -1104,11 +1999,30 @@ pub(crate) async fn download_single_assignment(
                 return Err(io_err);
             }
             offset += write_len as u64;
+            window_bytes = window_bytes.saturating_add(write_len as u64);
+            if seg_table.is_aggressive_split() && seg_table.flushed_sample_ranges(64).is_empty() {
+                let _ = write_buf.flush_now().await;
+            }
         }
 
         if reached_end {
             // 若该分片后半段已被其他空闲线程动态窃取，主动断开多余连接并刷盘收尾
             break;
+        }
+
+        if let Some(ref yp) = yield_pool {
+            if yp.has_healthy_dynamic_mirrors() {
+                let elapsed = window_started.elapsed();
+                if elapsed >= Duration::from_millis(600) {
+                    let cur_bps = (window_bytes as f64 / elapsed.as_secs_f64()) as u64;
+                    if cur_bps < PRIMARY_SLOW_YIELD_BPS {
+                        stream_err = Some(CoreError::Internal("__p2sp_yield__".into()));
+                        break;
+                    }
+                    window_started = Instant::now();
+                    window_bytes = 0;
+                }
+            }
         }
     }
 
@@ -1119,6 +2033,10 @@ pub(crate) async fn download_single_assignment(
 
     if let Some(err) = stream_err {
         return Err(err);
+    }
+
+    if done_tok.is_cancelled() || seg_table.is_all_completed() {
+        return Ok(());
     }
 
     // 校验流自然结束时是否确实写完了本分片（防止服务端提前静默断流）
@@ -1360,5 +2278,49 @@ mod tests {
         assert_eq!(retries, 1);
         assert_eq!(table.snapshot().0, 256);
         assert_eq!(table.persisted_snapshot().0, 256);
+    }
+
+    #[test]
+    fn test_adaptive_thread_bounds_tiers_and_ftp_protection() {
+        const MB: u64 = 1024 * 1024;
+        const GB: u64 = 1024 * MB;
+
+        // 5 档文件大小区间
+        assert_eq!(compute_adaptive_thread_bounds(MB, true, false, 1, 32), (1, 1));
+        assert_eq!(compute_adaptive_thread_bounds(4 * MB, true, false, 1, 32), (2, 4));
+        assert_eq!(compute_adaptive_thread_bounds(32 * MB, true, false, 1, 32), (4, 12));
+        assert_eq!(compute_adaptive_thread_bounds(256 * MB, true, false, 1, 32), (6, 24));
+        assert_eq!(compute_adaptive_thread_bounds(2 * GB, true, false, 1, 32), (8, 32));
+
+        // 不支持 Range 时强制单线程
+        assert_eq!(compute_adaptive_thread_bounds(2 * GB, false, false, 1, 32), (1, 1));
+
+        // 单 FTP 宿主保护 <= 8，多 FTP 镜像解锁上限
+        assert_eq!(compute_adaptive_thread_bounds(2 * GB, true, true, 1, 32), (8, 8));
+        assert_eq!(compute_adaptive_thread_bounds(2 * GB, true, true, 2, 32), (8, 16));
+        assert_eq!(compute_adaptive_thread_bounds(2 * GB, true, true, 5, 32), (8, 32));
+
+        // 全局上限裁剪
+        assert_eq!(compute_adaptive_thread_bounds(2 * GB, true, false, 1, 6), (6, 6));
+        assert_eq!(compute_adaptive_thread_bounds(32 * MB, true, false, 1, 10), (4, 10));
+    }
+
+    #[test]
+    fn test_congestion_error_classification() {
+        assert_eq!(classify_congestion_error(&CoreError::HttpStatus(429)), Some(429));
+        assert_eq!(classify_congestion_error(&CoreError::HttpStatus(503)), Some(503));
+        assert_eq!(classify_congestion_error(&CoreError::HttpStatus(509)), Some(509));
+        assert_eq!(classify_congestion_error(&CoreError::HttpStatus(404)), None);
+        assert_eq!(
+            classify_congestion_error(&CoreError::Ftp("421 Too many connections from your IP".into())),
+            Some(421)
+        );
+        assert_eq!(
+            classify_congestion_error(&CoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timeout"
+            ))),
+            Some(504)
+        );
     }
 }
